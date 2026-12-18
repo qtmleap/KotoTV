@@ -1,0 +1,17 @@
+{
+  "sourceLanguage": "ja",
+  "strings": {
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "KotoTV uses the local network to connect to your home KotoTV server for live TV and recordings."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

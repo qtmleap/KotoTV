@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1730"/>
+      <stop offset="52%" stop-color="#0A1022"/>
+      <stop offset="100%" stop-color="#060812"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="46%" r="54%">
+      <stop offset="0%" stop-color="#2B6BFF" stop-opacity="0.34"/>
+      <stop offset="60%" stop-color="#1A3B8F" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#0A1022" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="screenFill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#19336E"/>
+      <stop offset="55%" stop-color="#10214A"/>
+      <stop offset="100%" stop-color="#0B1530"/>
+    </linearGradient>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#C8D6F0"/>
+    </linearGradient>
+    <radialGradient id="liveGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FF2A3C" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#FF2A3C" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Full-bleed opaque background -->
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <rect width="1024" height="1024" fill="url(#glow)"/>
+
+  <!-- Widescreen TV display -->
+  <rect x="172" y="276" width="680" height="408" rx="64" fill="url(#screenFill)"/>
+  <rect x="172" y="276" width="680" height="408" rx="64" fill="none" stroke="url(#bezel)" stroke-width="34"/>
+
+  <!-- Subtle diagonal glass sheen inside screen -->
+  <path d="M 224 300 L 540 300 L 340 660 L 224 660 Q 196 660 196 632 L 196 328 Q 196 300 224 300 Z"
+        fill="#FFFFFF" fill-opacity="0.045"/>
+
+  <!-- Broadcast signal waves radiating from live dot -->
+  <path d="M 738 446 A 70 70 0 0 1 668 376"
+        fill="none" stroke="#E4EEFF" stroke-width="22" stroke-linecap="round" opacity="0.92"/>
+  <path d="M 738 494 A 118 118 0 0 1 620 376"
+        fill="none" stroke="#98BCFF" stroke-width="20" stroke-linecap="round" opacity="0.72"/>
+
+  <!-- Live broadcast red dot -->
+  <circle cx="738" cy="376" r="68" fill="url(#liveGlow)"/>
+  <circle cx="738" cy="376" r="32" fill="#E61224"/>
+  <circle cx="729" cy="367" r="9" fill="#FF8A93" opacity="0.7"/>
+
+  <!-- Minimalist detached TV stand bar -->
+  <rect x="362" y="742" width="300" height="30" rx="15" fill="url(#bezel)"/>
+</svg>

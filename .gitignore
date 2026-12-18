@@ -1,0 +1,12 @@
+.DS_Store
+.build/
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.dSYM.zip
+fastlane/.env
+fastlane/report.xml
+Packages/KotoTVCore/.build/
+Packages/KotoTVCore/.swiftpm/
