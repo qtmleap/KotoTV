@@ -5,7 +5,6 @@ import SwiftUI
 /// Uses a strict 2-tier typographic scale: `.body` title + `.footnote` metadata.
 struct CompactChannelRowView: View {
     let channel: Channel
-    var now: Date = .now
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -22,7 +21,7 @@ struct CompactChannelRowView: View {
                     Spacer(minLength: 4)
 
                     if let current = channel.currentProgram {
-                        KotoRemainingTimeLabel(minutes: current.remainingMinutes(at: now))
+                        LiveRemainingTimeLabel(program: current)
                     }
                 }
 
@@ -32,7 +31,7 @@ struct CompactChannelRowView: View {
                     .lineLimit(1)
 
                 if let current = channel.currentProgram {
-                    KotoProgressBar(progress: current.progress(at: now), height: 2.5)
+                    LiveProgramProgressBar(program: current, height: 2.5)
                 }
 
                 if let next = channel.nextProgram {
@@ -77,7 +76,6 @@ struct RecentChannelChipView: View {
 /// Live channel card for grid mode using consistent station-type backdrop & canonical number badge.
 struct ChannelCardView: View {
     let channel: Channel
-    var now: Date = .now
     var compact: Bool = false
 
     var body: some View {
@@ -106,7 +104,7 @@ struct ChannelCardView: View {
                     .fixedSize(horizontal: false, vertical: !compact)
 
                 if let current = channel.currentProgram {
-                    KotoProgressBar(progress: current.progress(at: now), height: 3)
+                    LiveProgramProgressBar(program: current, height: 3)
 
                     HStack(spacing: 4) {
                         Text(KotoTVFormatters.shortTime(current.startAt))
@@ -114,7 +112,7 @@ struct ChannelCardView: View {
                             .foregroundStyle(KotoTheme.textSecondary)
                             .lineLimit(1)
                         Spacer(minLength: 2)
-                        KotoRemainingTimeLabel(minutes: current.remainingMinutes(at: now))
+                        LiveRemainingTimeLabel(program: current)
                     }
                 }
 

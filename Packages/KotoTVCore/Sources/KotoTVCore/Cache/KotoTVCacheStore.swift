@@ -2,38 +2,67 @@ import Foundation
 import SwiftData
 
 /// Background SwiftData store for instant-launch caching of channels, EPG programs, and recordings.
-@ModelActor
+///
+/// A plain `actor` (not `@ModelActor`) so that both `ModelContainer` creation and every `ModelContext`
+/// operation run lazily on the actor's background executor. Constructing the store is therefore free and
+/// never touches SQLite on the main thread (e.g. inside `AppState.init`).
 public actor KotoTVCacheStore {
+    private enum Storage {
+        case persistent
+        case inMemory
+        case provided(ModelContainer)
+    }
+
+    private let storage: Storage
+    private var openedContext: ModelContext?
+    /// On-disk SQLite URL when the persistent store opened successfully; `nil` for in-memory stores.
+    private var storeURL: URL?
+
+    private init(storage: Storage) {
+        self.storage = storage
+    }
+
+    /// Source-compatible with the initializer synthesized by the former `@ModelActor` implementation.
+    public init(modelContainer: ModelContainer) {
+        storage = .provided(modelContainer)
+    }
+
     public static func makePersistent() -> KotoTVCacheStore {
-        let schema = Schema([
-            CachedChannelRecord.self,
-            CachedProgramRecord.self,
-            CachedRecordingRecord.self,
-            CachedScheduleRecord.self,
-        ])
-        let config = ModelConfiguration("KotoTVCache", schema: schema, isStoredInMemoryOnly: false)
-        do {
-            let container = try ModelContainer(for: schema, configurations: [config])
-            return KotoTVCacheStore(modelContainer: container)
-        } catch {
-            AppLogger.warning("Failed to open persistent SwiftData store, using in-memory: \(error.localizedDescription)")
-            return makeInMemory()
-        }
+        KotoTVCacheStore(storage: .persistent)
     }
 
     public static func makeInMemory() -> KotoTVCacheStore {
-        let schema = Schema([
-            CachedChannelRecord.self,
-            CachedProgramRecord.self,
-            CachedRecordingRecord.self,
-            CachedScheduleRecord.self,
-        ])
-        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-        do {
-            let container = try ModelContainer(for: schema, configurations: [config])
-            return KotoTVCacheStore(modelContainer: container)
-        } catch {
-            fatalError("Unable to initialize in-memory SwiftData ModelContainer: \(error)")
+        KotoTVCacheStore(storage: .inMemory)
+    }
+
+    /// Opens the underlying container ahead of first use (optional; every API opens lazily).
+    public func prepare() {
+        _ = modelContext
+    }
+
+    // MARK: - Container Lifecycle
+
+    private var modelContext: ModelContext {
+        if let openedContext {
+            return openedContext
+        }
+        let container = openContainer()
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        openedContext = context
+        return context
+    }
+
+    private func openContainer() -> ModelContainer {
+        switch storage {
+            case let .provided(container):
+                return container
+            case .inMemory:
+                return KotoTVCacheSchema.makeInMemoryContainer()
+            case .persistent:
+                let (container, url) = KotoTVCacheSchema.openPersistentContainer()
+                storeURL = url
+                return container
         }
     }
 
@@ -57,7 +86,7 @@ public actor KotoTVCacheStore {
             predicate: #Predicate { $0.serverKey == serverKey },
         )
         let existingRows = (try? modelContext.fetch(existingDescriptor)) ?? []
-        var existingByKey = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.compositeKey, $0) })
+        var existingByKey = Dictionary(existingRows.map { ($0.compositeKey, $0) }, uniquingKeysWith: { first, _ in first })
         var keptKeys = Set<String>()
 
         for (index, channel) in channels.enumerated() {
@@ -127,21 +156,36 @@ public actor KotoTVCacheStore {
         windowStart: Date,
         windowEnd: Date,
     ) {
+        let context = modelContext
         let encoder = KotoTVDateCoding.makeEncoder()
         let now = Date.now
         let pruneCutoff = now.addingTimeInterval(-86_400)
+        let incoming = programs.filter { $0.endAt >= pruneCutoff }
+        let incomingKeys = Set(incoming.map { "\(serverKey)|\($0.id)" })
 
-        let existingDescriptor = FetchDescriptor<CachedProgramRecord>(
+        let windowRows = (try? context.fetch(FetchDescriptor<CachedProgramRecord>(
             predicate: #Predicate {
                 $0.serverKey == serverKey
                     && $0.startAt < windowEnd
                     && $0.endAt > windowStart
             },
-        )
-        let existingRows = (try? modelContext.fetch(existingDescriptor)) ?? []
-        var existingByKey = Dictionary(uniqueKeysWithValues: existingRows.map { ($0.compositeKey, $0) })
+        ))) ?? []
+        let expiredRows = (try? context.fetch(FetchDescriptor<CachedProgramRecord>(
+            predicate: #Predicate { $0.serverKey == serverKey && $0.endAt < pruneCutoff },
+        ))) ?? []
 
-        for program in programs where program.endAt >= pruneCutoff {
+        var existingByKey = Dictionary(windowRows.map { ($0.compositeKey, $0) }, uniquingKeysWith: { first, _ in first })
+        for expired in expiredRows {
+            if incomingKeys.contains(expired.compositeKey) {
+                // Program was re-timed into the live window: update the row in place (unique key).
+                existingByKey[expired.compositeKey] = expired
+            } else {
+                existingByKey.removeValue(forKey: expired.compositeKey)
+                context.delete(expired)
+            }
+        }
+
+        for program in incoming {
             guard let data = try? encoder.encode(program) else { continue }
             let key = "\(serverKey)|\(program.id)"
             if let existing = existingByKey.removeValue(forKey: key) {
@@ -151,7 +195,7 @@ public actor KotoTVCacheStore {
                 existing.payload = data
                 existing.fetchedAt = now
             } else {
-                modelContext.insert(
+                context.insert(
                     CachedProgramRecord(
                         serverKey: serverKey,
                         channelId: program.channelId,
@@ -166,11 +210,10 @@ public actor KotoTVCacheStore {
         }
 
         for obsolete in existingByKey.values {
-            modelContext.delete(obsolete)
+            context.delete(obsolete)
         }
 
-        saveContextQuietly()
-        pruneExpiredPrograms(serverKey: serverKey, olderThan: pruneCutoff)
+        // Single save for upserts + window replacement + expiry pruning.
         saveContextQuietly()
     }
 
@@ -207,27 +250,23 @@ public actor KotoTVCacheStore {
 
     // MARK: - Stats & Maintenance
 
+    /// Approximate on-disk footprint for `serverKey` without materializing any payload `Data`.
+    ///
+    /// Uses `fetchCount` (no row faulting) and the SQLite store/WAL/SHM file sizes, attributing the file
+    /// size to this server proportionally to its share of rows. In-memory stores (tests / fallback) sum
+    /// payload sizes directly since their data is already resident.
     public func stats(serverKey: String) -> CacheStats {
-        let channels = (try? modelContext.fetch(
-            FetchDescriptor<CachedChannelRecord>(predicate: #Predicate { $0.serverKey == serverKey }),
-        )) ?? []
-        let programs = (try? modelContext.fetch(
-            FetchDescriptor<CachedProgramRecord>(predicate: #Predicate { $0.serverKey == serverKey }),
-        )) ?? []
-        let recordings = (try? modelContext.fetch(
-            FetchDescriptor<CachedRecordingRecord>(predicate: #Predicate { $0.serverKey == serverKey }),
-        )) ?? []
-        let schedules = (try? modelContext.fetch(
-            FetchDescriptor<CachedScheduleRecord>(predicate: #Predicate { $0.serverKey == serverKey }),
-        )) ?? []
+        let context = modelContext
+        let serverRows = rowCount(serverKey: serverKey, in: context)
+        guard serverRows > 0 else { return CacheStats() }
 
-        let totalBytes =
-            channels.reduce(Int64(0)) { $0 + Int64($1.payload.count) }
-                + programs.reduce(Int64(0)) { $0 + Int64($1.payload.count) }
-                + recordings.reduce(Int64(0)) { $0 + Int64($1.payload.count) }
-                + schedules.reduce(Int64(0)) { $0 + Int64($1.payload.count) }
-
-        return CacheStats(totalBytes: totalBytes)
+        guard let storeURL else {
+            return CacheStats(totalBytes: inMemoryPayloadBytes(serverKey: serverKey, in: context))
+        }
+        let fileBytes = KotoTVCacheSchema.storeFileBytes(at: storeURL)
+        let allRows = max(rowCount(serverKey: nil, in: context), serverRows)
+        let share = Double(serverRows) / Double(allRows)
+        return CacheStats(totalBytes: max(1, Int64((Double(fileBytes) * share).rounded())))
     }
 
     public func clearAll(serverKey: String) {
@@ -237,9 +276,11 @@ public actor KotoTVCacheStore {
         try? modelContext.delete(model: CachedScheduleRecord.self, where: #Predicate { $0.serverKey == serverKey })
         saveContextQuietly()
     }
+}
 
-    // MARK: - Private Helpers
+// MARK: - Private Helpers
 
+extension KotoTVCacheStore {
     private func syncRecordingRows(
         _ recordings: [Recording],
         serverKey: String,
@@ -248,7 +289,8 @@ public actor KotoTVCacheStore {
     ) {
         let desc = FetchDescriptor<CachedRecordingRecord>(predicate: #Predicate { $0.serverKey == serverKey })
         var existingByKey = Dictionary(
-            uniqueKeysWithValues: ((try? modelContext.fetch(desc)) ?? []).map { ($0.compositeKey, $0) },
+            ((try? modelContext.fetch(desc)) ?? []).map { ($0.compositeKey, $0) },
+            uniquingKeysWith: { first, _ in first },
         )
 
         for recording in recordings {
@@ -283,7 +325,8 @@ public actor KotoTVCacheStore {
     ) {
         let desc = FetchDescriptor<CachedScheduleRecord>(predicate: #Predicate { $0.serverKey == serverKey })
         var existingByKey = Dictionary(
-            uniqueKeysWithValues: ((try? modelContext.fetch(desc)) ?? []).map { ($0.compositeKey, $0) },
+            ((try? modelContext.fetch(desc)) ?? []).map { ($0.compositeKey, $0) },
+            uniquingKeysWith: { first, _ in first },
         )
 
         for schedule in schedules {
@@ -310,11 +353,28 @@ public actor KotoTVCacheStore {
         }
     }
 
-    private func pruneExpiredPrograms(serverKey: String, olderThan cutoff: Date) {
-        try? modelContext.delete(
-            model: CachedProgramRecord.self,
-            where: #Predicate { $0.serverKey == serverKey && $0.endAt < cutoff },
-        )
+    private func rowCount(serverKey: String?, in context: ModelContext) -> Int {
+        func count(_ descriptor: FetchDescriptor<some PersistentModel>) -> Int {
+            (try? context.fetchCount(descriptor)) ?? 0
+        }
+        guard let serverKey else {
+            return count(FetchDescriptor<CachedChannelRecord>()) + count(FetchDescriptor<CachedProgramRecord>())
+                + count(FetchDescriptor<CachedRecordingRecord>()) + count(FetchDescriptor<CachedScheduleRecord>())
+        }
+        return count(FetchDescriptor<CachedChannelRecord>(predicate: #Predicate { $0.serverKey == serverKey }))
+            + count(FetchDescriptor<CachedProgramRecord>(predicate: #Predicate { $0.serverKey == serverKey }))
+            + count(FetchDescriptor<CachedRecordingRecord>(predicate: #Predicate { $0.serverKey == serverKey }))
+            + count(FetchDescriptor<CachedScheduleRecord>(predicate: #Predicate { $0.serverKey == serverKey }))
+    }
+
+    private func inMemoryPayloadBytes(serverKey: String, in context: ModelContext) -> Int64 {
+        func bytes<Model: PersistentModel>(_ descriptor: FetchDescriptor<Model>, _ payload: (Model) -> Data) -> Int64 {
+            ((try? context.fetch(descriptor)) ?? []).reduce(Int64(0)) { $0 + Int64(payload($1).count) }
+        }
+        return bytes(FetchDescriptor<CachedChannelRecord>(predicate: #Predicate { $0.serverKey == serverKey }), \.payload)
+            + bytes(FetchDescriptor<CachedProgramRecord>(predicate: #Predicate { $0.serverKey == serverKey }), \.payload)
+            + bytes(FetchDescriptor<CachedRecordingRecord>(predicate: #Predicate { $0.serverKey == serverKey }), \.payload)
+            + bytes(FetchDescriptor<CachedScheduleRecord>(predicate: #Predicate { $0.serverKey == serverKey }), \.payload)
     }
 
     private func saveContextQuietly() {

@@ -1,7 +1,7 @@
 import KotoTVCore
 import SwiftUI
 
-struct EPGDayChoice: Identifiable {
+struct EPGDayChoice: Identifiable, Equatable {
     let offset: Int
     let date: Date
     let shortWeekday: String

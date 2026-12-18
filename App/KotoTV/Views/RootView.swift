@@ -3,6 +3,10 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(AppState.self) private var appState
+    @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
 
     var body: some View {
         @Bindable var bindableState = appState
@@ -50,12 +54,25 @@ struct RootView: View {
         }
         #endif
         .task {
-            if appState.settings.hasCompletedSetup {
-                await appState.hydrateFromCache()
-                await appState.refreshAll()
-                appState.startRecordingEventListener()
+            guard appState.settings.hasCompletedSetup else { return }
+            // Cache hydrate + network refresh start together; iPhone defers /api/health to the health screen.
+            await appState.startSession(includeHealth: !isCompactPhoneLayout)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+                case .active: appState.sceneDidBecomeActive()
+                case .background: appState.sceneDidEnterBackground()
+                default: break
             }
         }
+    }
+
+    private var isCompactPhoneLayout: Bool {
+        #if os(iOS)
+        isPhoneIdiom || horizontalSizeClass == .compact
+        #else
+        false
+        #endif
     }
 
     private var isPhoneIdiom: Bool {
@@ -115,6 +132,39 @@ struct RootView: View {
             .tabViewStyle(.sidebarAdaptable)
             #endif
             .tint(KotoTheme.signalBlue)
+        }
+    }
+}
+
+enum MainTab: String, CaseIterable, Identifiable, Hashable {
+    case live
+    case epg
+    case recordings
+    case schedules
+    case serverHealth
+    case settings
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+            case .live: String(localized: "テレビ")
+            case .epg: String(localized: "番組表")
+            case .recordings: String(localized: "録画")
+            case .schedules: String(localized: "予約")
+            case .serverHealth: String(localized: "サーバーヘルス")
+            case .settings: String(localized: "設定")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+            case .live: "tv"
+            case .epg: "calendar.day.timeline.left"
+            case .recordings: "film.stack"
+            case .schedules: "calendar.badge.clock"
+            case .serverHealth: "heart.text.square"
+            case .settings: "gearshape"
         }
     }
 }

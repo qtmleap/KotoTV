@@ -93,4 +93,40 @@ struct DTOCodableTests {
         #expect(KotoTVFormatters.japaneseDurationLabel(seconds: 5_400) == "1時間30分")
         #expect(KotoTVFormatters.japaneseDurationLabel(seconds: 7_200) == "2時間")
     }
+
+    @Test(
+        "Parses ISO8601 with/without fractional seconds and Z/+09:00 offsets",
+        arguments: [
+            ("2026-04-21T10:00:00.000Z", 1_776_765_600.0),
+            ("2026-04-21T10:00:00Z", 1_776_765_600.0),
+            ("2026-04-21T19:00:00+09:00", 1_776_765_600.0),
+            ("2026-04-21T19:00:00.500+09:00", 1_776_765_600.5),
+            ("2026-04-21T10:00:00.123Z", 1_776_765_600.123),
+        ],
+    )
+    func parseISO8601Variants(input: String, expected: Double) throws {
+        let date = try #require(KotoTVDateCoding.parseISO8601(input))
+        #expect(abs(date.timeIntervalSince1970 - expected) < 0.000_5)
+    }
+
+    @Test("Rejects malformed ISO8601 strings")
+    func parseISO8601Rejects() {
+        #expect(KotoTVDateCoding.parseISO8601("not-a-date") == nil)
+        #expect(KotoTVDateCoding.parseISO8601("2026-04-21") == nil)
+    }
+
+    @Test("Round-trips dates through the shared encoder/decoder with millisecond precision")
+    func iso8601RoundTrip() throws {
+        let original = Date(timeIntervalSince1970: 1_776_765_600.25)
+        let formatted = KotoTVDateCoding.formatISO8601(original)
+        #expect(formatted == "2026-04-21T10:00:00.250Z")
+        #expect(KotoTVDateCoding.parseISO8601(formatted) == original)
+
+        struct Box: Codable, Equatable { let at: Date }
+        for input in ["2026-04-21T19:00:00+09:00", "2026-04-21T10:00:00Z", "2026-04-21T10:00:00.250Z"] {
+            let decoded = try decoder.decode(Box.self, from: Data(#"{"at":"\#(input)"}"#.utf8))
+            let encoded = try KotoTVDateCoding.makeEncoder().encode(decoded)
+            #expect(try decoder.decode(Box.self, from: encoded) == decoded)
+        }
+    }
 }

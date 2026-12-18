@@ -47,9 +47,8 @@ struct KotoChannelNumberBadge: View {
     private var badgeHeight: CGFloat { size == .standard ? 34 : 28 }
 
     var body: some View {
-        let logoURL = channel.flatMap { appState.client.channelLogoURL(for: $0) }
         Group {
-            if let logoURL {
+            if let channel, let logoURL = appState.client.channelLogoURL(for: channel) {
                 RemoteChannelLogoImage(
                     url: logoURL,
                     accessToken: appState.client.bearerAccessToken,
@@ -93,12 +92,12 @@ struct KotoNetworkFilterBar: View {
             HStack(spacing: 22) {
                 if includeAll {
                     tabButton(label: String(localized: "すべて"), isSelected: selectedType == nil) {
-                        withAnimation(.snappy(duration: 0.2)) { selectedType = nil }
+                        selectedType = nil
                     }
                 }
                 ForEach(availableTypes) { type in
                     tabButton(label: type.displayName, isSelected: selectedType == type) {
-                        withAnimation(.snappy(duration: 0.2)) { selectedType = type }
+                        selectedType = type
                     }
                 }
             }
@@ -116,6 +115,7 @@ struct KotoNetworkFilterBar: View {
                     Rectangle()
                         .fill(isSelected ? Color.white : Color.clear)
                         .frame(height: 2)
+                        .animation(.snappy(duration: 0.2), value: isSelected)
                 }
                 .contentShape(Rectangle())
         }
@@ -131,15 +131,13 @@ struct KotoProgressBar: View {
 
     var body: some View {
         let clamped = min(max(progress, 0), 1)
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.white.opacity(0.18))
-                Capsule()
-                    .fill(tint)
-                    .frame(width: max(height, proxy.size.width * clamped))
-            }
+        ZStack(alignment: .leading) {
+            Color.white.opacity(0.18)
+            tint
+                .scaleEffect(x: clamped, anchor: .leading)
         }
         .frame(height: height)
+        .clipShape(Capsule())
     }
 }
 
@@ -216,6 +214,12 @@ struct KotoPullToSearchBar: View {
     }
 }
 
+enum SearchRevealZone: Equatable {
+    case pulledDown
+    case rest
+    case scrolledPast
+}
+
 extension View {
     /// Reveals an inline search bar when pulling down from the top of a ScrollView,
     /// and hides it again when scrolling back down while empty and unfocused.
@@ -224,14 +228,18 @@ extension View {
         isFocused: Bool,
         searchText: String,
     ) -> some View {
-        onScrollGeometryChange(for: CGFloat.self) { geometry in
-            geometry.contentOffset.y + geometry.contentInsets.top
-        } action: { _, newOffset in
-            if !isRevealed.wrappedValue, newOffset < -24 {
+        // Quantised into a discrete zone so the action only fires on zone changes, not on every scroll frame.
+        onScrollGeometryChange(for: SearchRevealZone.self) { geometry in
+            let offset = geometry.contentOffset.y + geometry.contentInsets.top
+            if offset < -24 { return .pulledDown }
+            if offset > 44 { return .scrolledPast }
+            return .rest
+        } action: { _, zone in
+            if zone == .pulledDown, !isRevealed.wrappedValue {
                 withAnimation(.snappy(duration: 0.22)) {
                     isRevealed.wrappedValue = true
                 }
-            } else if isRevealed.wrappedValue, !isFocused, searchText.isEmpty, newOffset > 44 {
+            } else if zone == .scrolledPast, isRevealed.wrappedValue, !isFocused, searchText.isEmpty {
                 withAnimation(.snappy(duration: 0.22)) {
                     isRevealed.wrappedValue = false
                 }

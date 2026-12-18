@@ -122,6 +122,7 @@ def build_for_appstore(api_key:, build_number:, readonly_match: true)
   marketing_version = ENV["MARKETING_VERSION"].to_s.strip
   xcargs = [
     "-skipPackagePluginValidation",
+    "-skipMacroValidation",
     "CURRENT_PROJECT_VERSION=#{build_number}"
   ]
   xcargs << "MARKETING_VERSION=#{marketing_version}" unless marketing_version.empty?

@@ -2,18 +2,33 @@ import Kingfisher
 import SwiftUI
 
 /// SwiftUI remote image view backed by Kingfisher (MIT) so app targets only link KotoTVCore.
+/// Images are downsampled to `targetSize` (points × display scale) and decoded off the main thread, and
+/// in-flight downloads are cancelled when the cell scrolls away.
 public struct RemoteThumbnailImage<Placeholder: View>: View {
     private let url: URL?
+    private let targetSize: CGSize
     private let placeholder: () -> Placeholder
 
-    public init(url: URL?, @ViewBuilder placeholder: @escaping () -> Placeholder) {
+    @Environment(\.displayScale) private var displayScale
+
+    public init(
+        url: URL?,
+        targetSize: CGSize = CGSize(width: 320, height: 180),
+        @ViewBuilder placeholder: @escaping () -> Placeholder,
+    ) {
         self.url = url
+        self.targetSize = targetSize
         self.placeholder = placeholder
     }
 
     public var body: some View {
         if let url {
             KFImage(url)
+                .setProcessor(DownsamplingImageProcessor(size: targetSize))
+                .scaleFactor(displayScale)
+                .backgroundDecode()
+                .cancelOnDisappear(true)
+                .cacheOriginalImage()
                 .placeholder { placeholder() }
                 .fade(duration: 0.2)
                 .resizable()
@@ -45,6 +60,8 @@ public struct RemoteChannelLogoImage<Fallback: View>: View {
         self.accessToken = accessToken
         self.cornerRadius = cornerRadius
         self.fallback = fallback
+        // Start in the loaded state for already-cached logos so re-rendered rows don't flash the fallback.
+        _isLoaded = State(initialValue: url.map { ImageCache.default.isCached(forKey: $0.cacheKey) } ?? false)
     }
 
     public var body: some View {

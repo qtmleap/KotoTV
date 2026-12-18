@@ -69,7 +69,10 @@ struct RecordingsView: View {
     }
 
     var body: some View {
-        ScrollView {
+        let recordings = filteredRecordings
+        let schedules = filteredSchedules
+        let channelsById = Dictionary(appState.channels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 #if os(iOS)
                 if isSearchRevealed || !searchText.isEmpty {
@@ -93,7 +96,7 @@ struct RecordingsView: View {
                 #endif
 
                 if lockedFilter == nil {
-                    segmentBar
+                    segmentBar(recordedCount: recordings.count, scheduleCount: schedules.count)
                         .padding(.horizontal, horizontalPadding)
                 }
 
@@ -105,9 +108,9 @@ struct RecordingsView: View {
                 }
 
                 if activeFilter == .recorded {
-                    recordedContent
+                    recordedContent(items: recordings, channels: channelsById)
                 } else {
-                    schedulesContent
+                    schedulesContent(items: schedules, channels: channelsById)
                 }
             }
             .padding(.vertical, 12)
@@ -196,10 +199,10 @@ struct RecordingsView: View {
         #endif
     }
 
-    private var segmentBar: some View {
+    private func segmentBar(recordedCount: Int, scheduleCount: Int) -> some View {
         Picker("録画フィルタ", selection: $selectedFilter) {
-            Text("録画済み (\(filteredRecordings.count))").tag(Filter.recorded)
-            Text("予約 (\(filteredSchedules.count))").tag(Filter.schedules)
+            Text("録画済み (\(recordedCount))").tag(Filter.recorded)
+            Text("予約 (\(scheduleCount))").tag(Filter.schedules)
         }
         .pickerStyle(.segmented)
         .frame(maxWidth: isCompactWidth ? .infinity : KotoLayout.segmentedControlMaxWidth)
@@ -208,16 +211,8 @@ struct RecordingsView: View {
 }
 
 private extension RecordingsView {
-    struct ScheduleBucket: Identifiable {
-        let key: Date
-        let label: String
-        let showRowDate: Bool
-        var items: [RecordingSchedule]
-        var id: Date { key }
-    }
-
     @ViewBuilder
-    var recordedContent: some View {
+    func recordedContent(items: [Recording], channels: [String: Channel]) -> some View {
         if appState.isLoadingRecordings && appState.recordings.isEmpty {
             ProgressView("録画一覧を読み込み中…")
                 .tint(.white)
@@ -261,14 +256,15 @@ private extension RecordingsView {
             }
             .frame(maxWidth: .infinity, minHeight: 260)
             .padding(.horizontal, horizontalPadding)
-        } else if filteredRecordings.isEmpty {
+        } else if items.isEmpty {
             ContentUnavailableView.search(text: trimmedSearch)
                 .foregroundStyle(KotoTheme.textSecondary)
                 .frame(maxWidth: .infinity, minHeight: 220)
         } else if isCompactWidth {
+            let lastId = items.last?.id
             LazyVStack(spacing: 0) {
-                ForEach(Array(filteredRecordings.enumerated()), id: \.element.id) { index, recording in
-                    let channel = appState.channel(for: recording.channelId)
+                ForEach(items) { recording in
+                    let channel = channels[recording.channelId]
                     let thumb = recording.thumbnailUrl.flatMap { appState.client.resolveMediaURL($0) }
                     Button {
                         appState.startWatchingRecording(recording)
@@ -288,7 +284,7 @@ private extension RecordingsView {
                         }
                     }
 
-                    if index < filteredRecordings.count - 1 {
+                    if recording.id != lastId {
                         Divider()
                             .overlay(KotoTheme.hairline)
                             .padding(.leading, horizontalPadding + 132)
@@ -297,8 +293,8 @@ private extension RecordingsView {
             }
         } else {
             LazyVGrid(columns: gridColumns, spacing: 20) {
-                ForEach(filteredRecordings) { recording in
-                    let channel = appState.channel(for: recording.channelId)
+                ForEach(items) { recording in
+                    let channel = channels[recording.channelId]
                     let thumb = recording.thumbnailUrl.flatMap { appState.client.resolveMediaURL($0) }
                     Button {
                         appState.startWatchingRecording(recording)
@@ -316,32 +312,8 @@ private extension RecordingsView {
         }
     }
 
-    var groupedSchedules: [ScheduleBucket] {
-        let calendar = Calendar.current
-        var buckets: [ScheduleBucket] = []
-        for schedule in filteredSchedules {
-            let dayStart = calendar.startOfDay(for: schedule.startAt)
-            let isRelative = calendar.isDateInToday(dayStart) || calendar.isDateInTomorrow(dayStart)
-            let label = if calendar.isDateInToday(dayStart) {
-                String(localized: "今日")
-            } else if calendar.isDateInTomorrow(dayStart) {
-                String(localized: "明日")
-            } else {
-                KotoTVFormatters.shortDate(dayStart)
-            }
-            if let index = buckets.firstIndex(where: { $0.key == dayStart }) {
-                buckets[index].items.append(schedule)
-            } else {
-                buckets.append(
-                    ScheduleBucket(key: dayStart, label: label, showRowDate: !isRelative, items: [schedule]),
-                )
-            }
-        }
-        return buckets
-    }
-
     @ViewBuilder
-    var schedulesContent: some View {
+    func schedulesContent(items: [RecordingSchedule], channels: [String: Channel]) -> some View {
         if appState.schedules.isEmpty {
             VStack(spacing: 16) {
                 ContentUnavailableView(
@@ -360,13 +332,13 @@ private extension RecordingsView {
             }
             .frame(maxWidth: .infinity, minHeight: 260)
             .padding(.horizontal, horizontalPadding)
-        } else if filteredSchedules.isEmpty {
+        } else if items.isEmpty {
             ContentUnavailableView.search(text: trimmedSearch)
                 .foregroundStyle(KotoTheme.textSecondary)
                 .frame(maxWidth: .infinity, minHeight: 220)
         } else {
             LazyVStack(alignment: .leading, spacing: 18) {
-                ForEach(groupedSchedules) { group in
+                ForEach(RecordingScheduleBucket.group(items)) { group in
                     VStack(alignment: .leading, spacing: 0) {
                         Text(group.label)
                             .font(.footnote.weight(.semibold))
@@ -375,16 +347,17 @@ private extension RecordingsView {
                             .padding(.bottom, 6)
 
                         VStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(group.items.enumerated()), id: \.element.id) { index, schedule in
+                            let lastScheduleId = group.items.last?.id
+                            ForEach(group.items) { schedule in
                                 RecordingScheduleRowView(
                                     schedule: schedule,
-                                    channel: appState.channel(for: schedule.channelId),
+                                    channel: channels[schedule.channelId],
                                     showDate: group.showRowDate,
                                     onRequestCancel: { pendingCancelSchedule = schedule },
                                 )
                                 .padding(.horizontal, isCompactWidth ? horizontalPadding : 16)
 
-                                if index < group.items.count - 1 {
+                                if schedule.id != lastScheduleId {
                                     Divider()
                                         .overlay(KotoTheme.hairline)
                                         .padding(.leading, isCompactWidth ? horizontalPadding : 16)

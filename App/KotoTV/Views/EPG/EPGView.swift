@@ -1,3 +1,4 @@
+import Combine
 import KotoTVCore
 import SwiftUI
 
@@ -15,13 +16,36 @@ struct EPGView: View {
     @State private var selectedProgram: Program?
     @State private var jumpHour: Int?
     @State private var jumpToken = UUID()
+    @State private var days = EPGDayChoice.nextSevenDays()
+    /// Window the current `programs` were fetched for (fixed at load time, never re-derived from `.now`).
+    @State private var loadedWindow: EPGLoadedWindow?
+    /// Render-ready model, rebuilt only when its inputs change (never per `body`).
+    @State private var layout = EPGGridLayout.empty(metrics: .make(isRegularWidth: false))
+    @State private var layoutRevision = 0
+    @State private var timelineTargets: [String: String] = [:]
+    @State private var positionTracker = EPGTimelinePositionTracker()
+    @State private var loadGeneration = 0
 
     private var style: EPGDisplayStyle {
         appState.settings.epgDisplayStyle
     }
 
-    private var days: [EPGDayChoice] {
-        EPGDayChoice.nextSevenDays()
+    private var isRegularWidth: Bool {
+        #if os(iOS)
+        horizontalSizeClass == .regular
+        #else
+        true
+        #endif
+    }
+
+    /// Inputs (other than `programs`, which `loadPrograms` applies directly) that require a layout rebuild.
+    private var layoutInputs: EPGLayoutInputs {
+        EPGLayoutInputs(
+            channels: appState.channels,
+            schedules: appState.schedules,
+            selectedType: selectedType,
+            isRegularWidth: isRegularWidth,
+        )
     }
 
     private var availableChannelTypes: [ChannelType] {
@@ -30,26 +54,9 @@ struct EPGView: View {
         }
     }
 
-    private var windowRange: (start: Date, end: Date) {
-        let calendar = Calendar.current
-        if dayOffset == 0 {
-            let start = calendar.date(byAdding: .hour, value: -1, to: .now) ?? .now
-            let end = calendar.date(byAdding: .hour, value: 12, to: .now) ?? .now
-            return (start, end)
-        }
-        let targetDay = calendar.date(byAdding: .day, value: dayOffset, to: .now) ?? .now
-        let start = calendar.startOfDay(for: targetDay)
-        let end = calendar.date(byAdding: .hour, value: 24, to: start) ?? start.addingTimeInterval(86_400)
-        return (start, end)
-    }
-
     private var visibleChannels: [Channel] {
         guard let selectedType else { return appState.channels }
         return appState.channels.filter { $0.type == selectedType }
-    }
-
-    private var programsByChannel: [String: [Program]] {
-        Dictionary(grouping: programs, by: \.channelId)
     }
 
     private var horizontalPadding: CGFloat {
@@ -80,7 +87,11 @@ struct EPGView: View {
         .toolbar {
             ToolbarItem(placement: .automatic) {
                 Button {
-                    withAnimation(.snappy(duration: 0.2)) {
+                    // No implicit animation: diffing thousands of EPG cells inside an animation
+                    // transaction is expensive and produces stray layout animations.
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
                         appState.settings.epgDisplayStyle = style == .grid2D ? .timeline : .grid2D
                     }
                 } label: {
@@ -104,6 +115,12 @@ struct EPGView: View {
         .onChange(of: dayOffset) { _, _ in
             jumpHour = nil
         }
+        .onChange(of: layoutInputs, initial: true) { _, _ in
+            rebuildLayout()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: RunLoop.main)) { _ in
+            refreshDaysIfNeeded()
+        }
         .sheet(item: $selectedProgram) { program in
             ProgramDetailSheet(
                 program: program,
@@ -111,7 +128,8 @@ struct EPGView: View {
             )
             .environment(appState)
         }
-        .task(id: dayOffset) {
+        .task(id: EPGLoadTrigger(dayOffset: dayOffset, epgRevision: appState.epgRevision)) {
+            refreshDaysIfNeeded()
             if appState.channels.isEmpty {
                 await appState.refreshChannels()
             }
@@ -130,6 +148,7 @@ struct EPGView: View {
                 jumpHour: $jumpHour,
             ) { hour in
                 jumpHour = hour
+                timelineTargets = layout.timelineTargets(hour: hour)
                 jumpToken = UUID()
             }
 
@@ -140,12 +159,18 @@ struct EPGView: View {
                     } else if isLoading && programs.isEmpty {
                         loadingState
                     } else {
-                        ForEach(visibleChannels) { channel in
-                            let channelPrograms = (programsByChannel[channel.id] ?? [])
-                                .sorted { $0.startAt < $1.startAt }
-                            if !channelPrograms.isEmpty {
-                                channelRow(channel: channel, programs: channelPrograms)
-                            }
+                        let watchingId = appState.activeLiveChannel?.id
+                        ForEach(layout.timelineColumns) { column in
+                            EPGTimelineChannelRow(
+                                column: column,
+                                isWatchingChannel: watchingId == column.id,
+                                horizontalPadding: horizontalPadding,
+                                jumpToken: jumpToken,
+                                targetProgramId: timelineTargets[column.id],
+                                tracker: positionTracker,
+                                onWatch: { appState.startWatching(column.channel) },
+                                onSelectProgram: { selectedProgram = $0 },
+                            )
                         }
                     }
                 }
@@ -168,13 +193,8 @@ struct EPGView: View {
         } else if isLoading && programs.isEmpty {
             loadingState
         } else {
-            let range = windowRange
             EPG2DGridView(
-                channels: visibleChannels,
-                programsByChannel: programsByChannel,
-                schedules: appState.schedules,
-                windowStart: range.start,
-                windowEnd: range.end,
+                layout: layout,
                 days: days,
                 availableTypes: availableChannelTypes,
                 horizontalPadding: horizontalPadding,
@@ -213,114 +233,102 @@ struct EPGView: View {
         .background(KotoTheme.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .padding(.horizontal, horizontalPadding)
     }
-
-    private func channelRow(channel: Channel, programs: [Program]) -> some View {
-        let isWatchingChannel = appState.activeLiveChannel?.id == channel.id
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                KotoChannelNumberBadge(channel: channel, size: .compact)
-
-                Text(channel.name)
-                    .font(.headline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
-
-                Spacer()
-
-                Button {
-                    appState.startWatching(channel)
-                } label: {
-                    Label("視聴", systemImage: "play.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(KotoTheme.elevatedSurface, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, horizontalPadding)
-
-            ScrollViewReader { scrollProxy in
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
-                        ForEach(programs) { program in
-                            let isReserved = appState.schedules.contains {
-                                $0.programId == program.id && $0.status != .cancelled
-                            }
-                            EPGProgramCardView(
-                                program: program,
-                                isReserved: isReserved,
-                                isCurrentlyWatching: isWatchingChannel && program.isLive(),
-                            ) {
-                                selectedProgram = program
-                            }
-                            .id(program.id)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .contentMargins(.horizontal, horizontalPadding, for: .scrollContent)
-                .onAppear {
-                    if let targetId = targetProgramId(in: programs, hour: jumpHour) {
-                        scrollProxy.scrollTo(targetId, anchor: .leading)
-                    }
-                }
-                .onChange(of: jumpToken) { _, _ in
-                    if let targetId = targetProgramId(in: programs, hour: jumpHour) {
-                        withAnimation(.snappy) {
-                            scrollProxy.scrollTo(targetId, anchor: .leading)
-                        }
-                    }
-                }
-            }
-        }
-    }
 }
 
 private extension EPGView {
-    func targetProgramId(in channelPrograms: [Program], hour: Int?) -> String? {
-        guard let hour else {
-            return channelPrograms.first(where: { $0.isLive() })?.id
-                ?? channelPrograms.first(where: { $0.endAt > .now })?.id
-                ?? channelPrograms.first?.id
-        }
+    static func window(for dayOffset: Int, now: Date = .now) -> EPGLoadedWindow {
         let calendar = Calendar.current
-        let baseDay = calendar.date(byAdding: .day, value: dayOffset, to: .now) ?? .now
-        guard let targetDate = calendar.date(bySettingHour: hour, minute: 0, second: 0, of: baseDay) else {
-            return channelPrograms.first?.id
+        if dayOffset == 0 {
+            let start = calendar.date(byAdding: .hour, value: -1, to: now) ?? now
+            let end = calendar.date(byAdding: .hour, value: 12, to: now) ?? now
+            return EPGLoadedWindow(start: start, end: end, dayOffset: 0)
         }
-        return channelPrograms.first(where: { $0.endAt > targetDate })?.id ?? channelPrograms.last?.id
+        let targetDay = calendar.date(byAdding: .day, value: dayOffset, to: now) ?? now
+        let start = calendar.startOfDay(for: targetDay)
+        let end = calendar.date(byAdding: .hour, value: 24, to: start) ?? start.addingTimeInterval(86_400)
+        return EPGLoadedWindow(start: start, end: end, dayOffset: dayOffset)
+    }
+
+    func refreshDaysIfNeeded() {
+        guard let first = days.first, !Calendar.current.isDateInToday(first.date) else { return }
+        days = EPGDayChoice.nextSevenDays()
+    }
+
+    /// Recomputes the render model. `refreshTargets` recomputes Timeline row targets for new data;
+    /// `jump` additionally moves already-visible rows (initial load / day change only).
+    func rebuildLayout(refreshTargets: Bool = false, jump: Bool = false) {
+        layoutRevision += 1
+        layout = EPGGridLayout.build(
+            revision: layoutRevision,
+            programs: programs,
+            channels: visibleChannels,
+            schedules: appState.schedules,
+            window: loadedWindow ?? Self.window(for: dayOffset),
+            metrics: .make(isRegularWidth: isRegularWidth),
+        )
+        guard refreshTargets else { return }
+        timelineTargets = layout.timelineTargets(hour: jumpHour)
+        if jump {
+            jumpToken = UUID()
+        }
+    }
+
+    func apply(_ newPrograms: [Program], window: EPGLoadedWindow) {
+        // Refreshes of the same day (pull-to-refresh, EPG sync) must not yank rows the user scrolled.
+        let isNewDay = loadedWindow?.dayOffset != window.dayOffset
+        programs = newPrograms
+        loadedWindow = window
+        rebuildLayout(refreshTargets: true, jump: isNewDay)
     }
 
     func loadPrograms() async {
-        let range = windowRange
+        loadGeneration += 1
+        let generation = loadGeneration
+        let window = Self.window(for: dayOffset)
+        // Drop results superseded by a newer load (e.g. fast day switching) or a cancelled task.
+        var isStale: Bool {
+            Task.isCancelled || generation != loadGeneration
+        }
 
-        let cached = await appState.loadCachedPrograms(startAt: range.start, endAt: range.end)
+        let cached = await appState.loadCachedPrograms(startAt: window.start, endAt: window.end)
+        guard !isStale else { return }
         if !cached.isEmpty {
-            programs = cached
+            apply(cached, window: window)
         }
 
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer {
+            // Only the latest load owns the spinner (a superseded load must not end the newer one's).
+            if generation == loadGeneration { isLoading = false }
+        }
 
         do {
             let response = try await appState.client.fetchPrograms(
                 channelId: nil,
-                startAt: range.start,
-                endAt: range.end,
+                startAt: window.start,
+                endAt: window.end,
             )
-            programs = response.programs
-            jumpToken = UUID()
-            await appState.saveCachedPrograms(response.programs, startAt: range.start, endAt: range.end)
+            guard !isStale else { return }
+            apply(response.programs, window: window)
+            await appState.saveCachedPrograms(response.programs, startAt: window.start, endAt: window.end)
         } catch {
+            guard !isStale else { return }
             if programs.isEmpty {
                 errorMessage = error.localizedDescription
             }
         }
     }
+}
+
+struct EPGLoadTrigger: Equatable {
+    let dayOffset: Int
+    let epgRevision: Int
+}
+
+struct EPGLayoutInputs: Equatable {
+    let channels: [Channel]
+    let schedules: [RecordingSchedule]
+    let selectedType: ChannelType?
+    let isRegularWidth: Bool
 }

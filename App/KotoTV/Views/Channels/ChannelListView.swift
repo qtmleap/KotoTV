@@ -11,12 +11,7 @@ struct ChannelListView: View {
     @State private var searchText = ""
     @State private var isSearchRevealed = false
     @FocusState private var isSearchFocused: Bool
-
-    private var availableTypes: [ChannelType] {
-        ChannelType.allCases.filter { type in
-            appState.channels.contains { $0.type == type }
-        }
-    }
+    @Environment(\.scenePhase) private var scenePhase
 
     private var effectiveGridMode: Bool {
         #if os(tvOS) || os(macOS)
@@ -24,32 +19,6 @@ struct ChannelListView: View {
         #else
         horizontalSizeClass == .regular ? true : appState.settings.preferChannelGrid
         #endif
-    }
-
-    private var filteredChannels: [Channel] {
-        appState.channels.filter { channel in
-            let matchesType = selectedType == nil || channel.type == selectedType
-            let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if query.isEmpty {
-                return matchesType
-            }
-            let inName = channel.name.localizedCaseInsensitiveContains(query)
-            let inTitle = channel.currentProgram?.title.localizedCaseInsensitiveContains(query) ?? false
-            let inNext = channel.nextProgram?.title.localizedCaseInsensitiveContains(query) ?? false
-            let inNumber = channel.displayChannelNumber.localizedCaseInsensitiveContains(query)
-            return matchesType && (inName || inTitle || inNext || inNumber)
-        }
-    }
-
-    private var groupedChannels: [(type: ChannelType, channels: [Channel])] {
-        if let selectedType {
-            let items = filteredChannels.filter { $0.type == selectedType }
-            return items.isEmpty ? [] : [(selectedType, items)]
-        }
-        return ChannelType.allCases.compactMap { type in
-            let items = filteredChannels.filter { $0.type == type }
-            return items.isEmpty ? nil : (type, items)
-        }
     }
 
     private var isCompactWidth: Bool {
@@ -88,165 +57,182 @@ struct ChannelListView: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    Section {
-                        LazyVStack(alignment: .leading, spacing: 16) {
-                            if appState.recentChannels.count >= 3 && searchText.isEmpty {
-                                recentStrip
-                            }
-
-                            if let error = appState.channelsError, appState.channels.isEmpty {
-                                errorCard(error)
-                            } else if appState.isLoadingChannels && appState.channels.isEmpty {
-                                ProgressView("チャンネルを読み込み中…")
-                                    .tint(.white)
-                                    .foregroundStyle(KotoTheme.textSecondary)
-                                    .frame(maxWidth: .infinity, minHeight: 200)
-                            } else if filteredChannels.isEmpty {
-                                ContentUnavailableView(
-                                    "該当するチャンネルがありません",
-                                    systemImage: "tv.slash",
-                                    description: Text("フィルタ条件を変更するか、サーバーとの接続状態を確認してください。"),
-                                )
-                                .foregroundStyle(KotoTheme.textSecondary)
-                                .frame(maxWidth: .infinity, minHeight: 200)
-                            } else {
-                                ForEach(groupedChannels, id: \.type) { group in
-                                    sectionView(type: group.type, channels: group.channels, now: context.date)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, horizontalPadding)
-                        .padding(.top, 12)
-                        .padding(.bottom, 28)
-                    } header: {
-                        VStack(spacing: 0) {
-                            #if os(iOS)
-                            if isSearchRevealed || !searchText.isEmpty {
-                                KotoPullToSearchBar(
-                                    prompt: "チャンネル・番組名で検索",
-                                    text: $searchText,
-                                    isFocused: $isSearchFocused,
-                                    onCancel: {
-                                        searchText = ""
-                                        isSearchFocused = false
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            isSearchRevealed = false
-                                        }
-                                    },
-                                )
-                                .frame(maxWidth: isCompactWidth ? .infinity : KotoLayout.searchBarMaxWidth)
-                                .frame(maxWidth: .infinity)
-                                .padding(.horizontal, horizontalPadding)
-                                .padding(.top, 8)
-                                .padding(.bottom, 6)
-                                .transition(.move(edge: .top).combined(with: .opacity))
-                            }
-                            #endif
-
-                            if !availableTypes.isEmpty {
-                                KotoNetworkFilterBar(
-                                    availableTypes: availableTypes,
-                                    selectedType: $selectedType,
-                                )
-                                .padding(.horizontal, horizontalPadding)
-                                .overlay(alignment: .bottom) {
-                                    Rectangle().fill(KotoTheme.hairline).frame(height: 1)
-                                }
-                            }
-                        }
-                        .background(KotoTheme.canvas)
-                    }
-                }
-            }
-            .refreshable {
-                await appState.refreshChannels()
-            }
+        let snapshot = ChannelListSnapshot(
+            channels: appState.channels,
+            selectedType: selectedType,
+            searchText: searchText,
+        )
+        let recent = appState.recentChannels
+        return channelScroll(snapshot: snapshot, recent: recent)
             #if os(iOS)
-            .pullToRevealSearch(
-                isRevealed: $isSearchRevealed,
-                isFocused: isSearchFocused,
-                searchText: searchText,
-            )
-            #endif
-            .background(KotoTheme.canvas.ignoresSafeArea())
-        }
-        #if os(iOS)
-        .navigationTitle(isCompactWidth ? "" : "KotoTV")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(KotoTheme.canvas, for: .navigationBar)
-        .toolbarBackground(.visible, for: .navigationBar)
-        #elseif os(macOS)
-        .searchable(text: $searchText, prompt: "チャンネル・番組名で検索")
-        #endif
-        .toolbar {
-            #if os(iOS)
-            if isCompactWidth {
-                ToolbarItem(placement: .principal) {
-                    brandHeader
-                }
-            } else if appState.settings.isDemoMode {
-                if #available(iOS 26.0, *) {
-                    ToolbarItem(placement: .topBarLeading) {
-                        demoBadge
-                    }
-                    .sharedBackgroundVisibility(.hidden)
-                } else {
-                    ToolbarItem(placement: .topBarLeading) {
-                        demoBadge
-                    }
-                }
-            }
+            .navigationTitle(isCompactWidth ? "" : "KotoTV")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(KotoTheme.canvas, for: .navigationBar)
+            .toolbarBackground(.visible, for: .navigationBar)
             #elseif os(macOS)
-            ToolbarItem(placement: .navigation) {
-                brandHeader
-            }
-            #else
-            ToolbarItem(placement: .automatic) {
-                brandHeader
-            }
+            .searchable(text: $searchText, prompt: "チャンネル・番組名で検索")
             #endif
-
-            #if os(iOS)
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    withAnimation(.snappy(duration: 0.22)) {
-                        isSearchRevealed = true
-                    }
-                    isSearchFocused = true
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                }
-                .accessibilityLabel("検索")
-
-                if isCompactWidth {
-                    layoutToggleButton
-                }
-            }
-            #else
-            ToolbarItemGroup(placement: .automatic) {
-                Button {
-                    Task { await appState.refreshChannels() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .help("チャンネル情報を更新")
-            }
-            #endif
-        }
-        .task {
-            if appState.channels.isEmpty {
-                await appState.refreshChannels()
-            }
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(30))
-                if !Task.isCancelled {
+            .toolbar { toolbarContent }
+            .task(id: isPollingActive) {
+                if appState.channels.isEmpty {
                     await appState.refreshChannels()
                 }
+                guard isPollingActive else { return }
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: ChannelListSnapshot.nextRefreshDelay(channels: appState.channels))
+                    if !Task.isCancelled {
+                        await appState.refreshChannels(silent: true)
+                    }
+                }
+            }
+    }
+
+    /// Poll only while the app is foregrounded and no live player is covering this tab.
+    private var isPollingActive: Bool {
+        scenePhase == .active && appState.activeLiveChannel == nil
+    }
+
+    private func channelScroll(snapshot: ChannelListSnapshot, recent: [Channel]) -> some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                Section {
+                    LazyVStack(alignment: .leading, spacing: 16) {
+                        if recent.count >= 3 && searchText.isEmpty {
+                            recentStrip(recent)
+                        }
+
+                        if let error = appState.channelsError, appState.channels.isEmpty {
+                            errorCard(error)
+                        } else if appState.isLoadingChannels && appState.channels.isEmpty {
+                            ProgressView("チャンネルを読み込み中…")
+                                .tint(.white)
+                                .foregroundStyle(KotoTheme.textSecondary)
+                                .frame(maxWidth: .infinity, minHeight: 200)
+                        } else if snapshot.filtered.isEmpty {
+                            ContentUnavailableView(
+                                "該当するチャンネルがありません",
+                                systemImage: "tv.slash",
+                                description: Text("フィルタ条件を変更するか、サーバーとの接続状態を確認してください。"),
+                            )
+                            .foregroundStyle(KotoTheme.textSecondary)
+                            .frame(maxWidth: .infinity, minHeight: 200)
+                        } else {
+                            ForEach(snapshot.grouped, id: \.type) { group in
+                                sectionView(type: group.type, channels: group.channels)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, horizontalPadding)
+                    .padding(.top, 12)
+                    .padding(.bottom, 28)
+                } header: {
+                    VStack(spacing: 0) {
+                        #if os(iOS)
+                        if isSearchRevealed || !searchText.isEmpty {
+                            KotoPullToSearchBar(
+                                prompt: "チャンネル・番組名で検索",
+                                text: $searchText,
+                                isFocused: $isSearchFocused,
+                                onCancel: {
+                                    searchText = ""
+                                    isSearchFocused = false
+                                    withAnimation(.snappy(duration: 0.22)) {
+                                        isSearchRevealed = false
+                                    }
+                                },
+                            )
+                            .frame(maxWidth: isCompactWidth ? .infinity : KotoLayout.searchBarMaxWidth)
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, horizontalPadding)
+                            .padding(.top, 8)
+                            .padding(.bottom, 6)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                        }
+                        #endif
+
+                        if !snapshot.availableTypes.isEmpty {
+                            KotoNetworkFilterBar(
+                                availableTypes: snapshot.availableTypes,
+                                selectedType: $selectedType,
+                            )
+                            .padding(.horizontal, horizontalPadding)
+                            .overlay(alignment: .bottom) {
+                                Rectangle().fill(KotoTheme.hairline).frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(KotoTheme.canvas)
+                }
             }
         }
+        .refreshable {
+            await appState.refreshChannels()
+        }
+        #if os(iOS)
+        .pullToRevealSearch(
+            isRevealed: $isSearchRevealed,
+            isFocused: isSearchFocused,
+            searchText: searchText,
+        )
+        #endif
+        .background(KotoTheme.canvas.ignoresSafeArea())
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        #if os(iOS)
+        if isCompactWidth {
+            ToolbarItem(placement: .principal) {
+                brandHeader
+            }
+        } else if appState.settings.isDemoMode {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarLeading) {
+                    demoBadge
+                }
+                .sharedBackgroundVisibility(.hidden)
+            } else {
+                ToolbarItem(placement: .topBarLeading) {
+                    demoBadge
+                }
+            }
+        }
+        #elseif os(macOS)
+        ToolbarItem(placement: .navigation) {
+            brandHeader
+        }
+        #else
+        ToolbarItem(placement: .automatic) {
+            brandHeader
+        }
+        #endif
+
+        #if os(iOS)
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button {
+                withAnimation(.snappy(duration: 0.22)) {
+                    isSearchRevealed = true
+                }
+                isSearchFocused = true
+            } label: {
+                Image(systemName: "magnifyingglass")
+            }
+            .accessibilityLabel("検索")
+
+            if isCompactWidth {
+                layoutToggleButton
+            }
+        }
+        #else
+        ToolbarItemGroup(placement: .automatic) {
+            Button {
+                Task { await appState.refreshChannels() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .help("チャンネル情報を更新")
+        }
+        #endif
     }
 
     private var layoutToggleButton: some View {
@@ -286,7 +272,7 @@ struct ChannelListView: View {
 }
 
 private extension ChannelListView {
-    var recentStrip: some View {
+    func recentStrip(_ recent: [Channel]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("最近見たチャンネル")
                 .font(.footnote.weight(.semibold))
@@ -294,7 +280,7 @@ private extension ChannelListView {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 10) {
-                    ForEach(appState.recentChannels) { channel in
+                    ForEach(recent) { channel in
                         Button {
                             appState.startWatching(channel)
                         } label: {
@@ -307,8 +293,9 @@ private extension ChannelListView {
         }
     }
 
-    func sectionView(type: ChannelType, channels: [Channel], now: Date) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+    func sectionView(type: ChannelType, channels: [Channel]) -> some View {
+        let lastId = channels.last?.id
+        return VStack(alignment: .leading, spacing: 8) {
             if selectedType == nil {
                 HStack(spacing: 6) {
                     Circle()
@@ -327,15 +314,15 @@ private extension ChannelListView {
 
             if !effectiveGridMode {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(channels.enumerated()), id: \.element.id) { index, channel in
+                    ForEach(channels) { channel in
                         Button {
                             appState.startWatching(channel)
                         } label: {
-                            CompactChannelRowView(channel: channel, now: now)
+                            CompactChannelRowView(channel: channel)
                         }
                         .buttonStyle(.plain)
 
-                        if index < channels.count - 1 {
+                        if channel.id != lastId {
                             Divider()
                                 .overlay(KotoTheme.hairline)
                                 .padding(.leading, 58)
@@ -348,7 +335,7 @@ private extension ChannelListView {
                         Button {
                             appState.startWatching(channel)
                         } label: {
-                            ChannelCardView(channel: channel, now: now, compact: isCompactWidth)
+                            ChannelCardView(channel: channel, compact: isCompactWidth)
                         }
                         #if os(tvOS)
                         .buttonStyle(.card)

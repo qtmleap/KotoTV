@@ -93,4 +93,58 @@ struct KotoTVCacheStoreTests {
         let afterClear = await store.stats(serverKey: serverKey)
         #expect(afterClear.isEmpty)
     }
+
+    @Test("Window save replaces obsolete rows within the synced window")
+    func programsWindowReplacement() async {
+        let store = KotoTVCacheStore.makeInMemory()
+        let now = Date.now
+        let serverKey = "demo"
+        let windowStart = now.addingTimeInterval(-3_600)
+        let windowEnd = now.addingTimeInterval(3_600 * 6)
+        func program(_ id: String, startOffset: TimeInterval) -> Program {
+            Program(
+                id: id,
+                channelId: "ch-1",
+                title: id,
+                startAt: now.addingTimeInterval(startOffset),
+                endAt: now.addingTimeInterval(startOffset + 1_800),
+                genres: [],
+            )
+        }
+
+        await store.savePrograms(
+            [program("a", startOffset: 0), program("b", startOffset: 1_800)],
+            serverKey: serverKey,
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+        )
+        // Second sync for the same window drops "b" and adds "c".
+        await store.savePrograms(
+            [program("a", startOffset: 0), program("c", startOffset: 3_600)],
+            serverKey: serverKey,
+            windowStart: windowStart,
+            windowEnd: windowEnd,
+        )
+
+        let loaded = await store.loadPrograms(serverKey: serverKey, startAt: windowStart, endAt: windowEnd)
+        #expect(loaded.map(\.id) == ["a", "c"])
+        let channelScoped = await store.loadPrograms(
+            serverKey: serverKey,
+            channelId: "ch-1",
+            startAt: windowStart,
+            endAt: windowEnd,
+        )
+        #expect(channelScoped.count == 2)
+    }
+
+    @Test("Stats are per-server and empty for unknown servers")
+    func statsIsolation() async {
+        let store = KotoTVCacheStore.makeInMemory()
+        await store.saveChannels(MockFixtures.sampleChannels(now: .now), serverKey: "a")
+
+        let statsA = await store.stats(serverKey: "a")
+        let statsB = await store.stats(serverKey: "b")
+        #expect(statsA.totalBytes > 0)
+        #expect(statsB.isEmpty)
+    }
 }

@@ -22,41 +22,41 @@ struct LivePlayerPortraitDeckView: View {
     }
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
-            VStack(spacing: 0) {
-                broadcastSummary(now: context.date)
+        let items = filteredChannels
+        let lastId = items.last?.id
+        VStack(spacing: 0) {
+            broadcastSummary()
 
-                Divider()
-                    .overlay(KotoTheme.hairline)
+            Divider()
+                .overlay(KotoTheme.hairline)
 
-                KotoNetworkFilterBar(
-                    availableTypes: availableTypes,
-                    selectedType: $selectedType,
-                )
-                .padding(.horizontal, KotoTheme.Metrics.gutter)
-                .overlay(alignment: .bottom) {
-                    Rectangle().fill(KotoTheme.hairline).frame(height: 1)
-                }
+            KotoNetworkFilterBar(
+                availableTypes: availableTypes,
+                selectedType: $selectedType,
+            )
+            .padding(.horizontal, KotoTheme.Metrics.gutter)
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(KotoTheme.hairline).frame(height: 1)
+            }
 
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(filteredChannels.enumerated()), id: \.element.id) { index, item in
-                            channelRow(item, now: context.date)
-                            if index < filteredChannels.count - 1 {
-                                Divider()
-                                    .overlay(KotoTheme.hairline)
-                                    .padding(.leading, 68)
-                            }
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        channelRow(item)
+                        if item.id != lastId {
+                            Divider()
+                                .overlay(KotoTheme.hairline)
+                                .padding(.leading, 68)
                         }
                     }
-                    .padding(.bottom, 24)
                 }
+                .padding(.bottom, 24)
             }
-            .background(KotoTheme.canvas)
         }
+        .background(KotoTheme.canvas)
     }
 
-    private func broadcastSummary(now: Date) -> some View {
+    private func broadcastSummary() -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 LiveDotBadge()
@@ -70,7 +70,7 @@ struct LivePlayerPortraitDeckView: View {
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 if let current = channel.currentProgram {
-                    KotoRemainingTimeLabel(minutes: current.remainingMinutes(at: now))
+                    LiveRemainingTimeLabel(program: current)
                 }
             }
 
@@ -80,7 +80,7 @@ struct LivePlayerPortraitDeckView: View {
                 .lineLimit(2)
 
             if let current = channel.currentProgram {
-                KotoProgressBar(progress: current.progress(at: now), height: 3)
+                LiveProgramProgressBar(program: current, height: 3)
 
                 if let next = channel.nextProgram {
                     Text("次: \(KotoTVFormatters.shortTime(next.startAt)) \(next.title)")
@@ -95,7 +95,7 @@ struct LivePlayerPortraitDeckView: View {
         .background(KotoTheme.surface)
     }
 
-    private func channelRow(_ item: Channel, now: Date) -> some View {
+    private func channelRow(_ item: Channel) -> some View {
         let isCurrent = item.id == channel.id
         return Button {
             if !isCurrent {
@@ -116,7 +116,7 @@ struct LivePlayerPortraitDeckView: View {
                         }
                         Spacer(minLength: 4)
                         if let program = item.currentProgram {
-                            KotoRemainingTimeLabel(minutes: program.remainingMinutes(at: now))
+                            LiveRemainingTimeLabel(program: program)
                         }
                     }
 

@@ -7,7 +7,11 @@ struct KotoTVApp: App {
     @State private var appState = AppState()
 
     init() {
+        #if DEBUG
         AppLogger.bootstrap(minLevel: .debug)
+        #else
+        AppLogger.bootstrap(minLevel: .info)
+        #endif
         KotoTVImageCache.configure()
     }
 

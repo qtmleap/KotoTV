@@ -23,13 +23,15 @@ struct ZappingOverlayView: View {
     }
 
     var body: some View {
+        let items = filtered
+        let lastId = items.last?.id
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("チャンネル切替")
                         .font(.headline.weight(.bold))
                         .foregroundStyle(.white)
-                    Text("\(filtered.count) 局放送中")
+                    Text("\(items.count) 局放送中")
                         .font(.caption)
                         .foregroundStyle(KotoTheme.textTertiary)
                 }
@@ -54,7 +56,7 @@ struct ZappingOverlayView: View {
 
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(Array(filtered.enumerated()), id: \.element.id) { index, channel in
+                    ForEach(items) { channel in
                         let isCurrent = channel.id == currentChannel.id
                         Button {
                             onSelect(channel)
@@ -73,7 +75,7 @@ struct ZappingOverlayView: View {
                                         }
                                         Spacer(minLength: 4)
                                         if let program = channel.currentProgram {
-                                            KotoRemainingTimeLabel(minutes: program.remainingMinutes())
+                                            LiveRemainingTimeLabel(program: program)
                                         }
                                     }
 
@@ -83,8 +85,8 @@ struct ZappingOverlayView: View {
                                         .lineLimit(1)
 
                                     if let program = channel.currentProgram {
-                                        KotoProgressBar(
-                                            progress: program.progress(),
+                                        LiveProgramProgressBar(
+                                            program: program,
                                             tint: isCurrent ? KotoTheme.liveCrimson : .white.opacity(0.55),
                                             height: 2.5,
                                         )
@@ -102,7 +104,7 @@ struct ZappingOverlayView: View {
                         }
                         .buttonStyle(.plain)
 
-                        if index < filtered.count - 1 {
+                        if channel.id != lastId {
                             Divider()
                                 .overlay(KotoTheme.hairline)
                                 .padding(.leading, 60)

@@ -7,6 +7,8 @@ struct SubsystemLogsView: View {
 
     @State private var selectedSubsystem: LogSubsystem = .mirakc
     @State private var logLines: [LogLine] = []
+    @State private var collapsedEntries: [CollapsedEntry] = []
+    @State private var exportText = ""
     @State private var isLoadingLogs = false
     @State private var loadError: String?
 
@@ -18,9 +20,9 @@ struct SubsystemLogsView: View {
         let count: Int
     }
 
-    private var collapsedEntries: [CollapsedEntry] {
+    private static func collapse(_ lines: [LogLine]) -> [CollapsedEntry] {
         var result: [CollapsedEntry] = []
-        for line in logLines.suffix(60) {
+        for line in lines.suffix(60) {
             if let last = result.last, last.level == line.level, last.message == line.message {
                 result[result.count - 1] = CollapsedEntry(
                     id: last.id,
@@ -38,12 +40,19 @@ struct SubsystemLogsView: View {
         return result
     }
 
-    private var exportText: String {
-        collapsedEntries.map { entry in
+    private func makeExportText(_ entries: [CollapsedEntry]) -> String {
+        entries.map { entry in
             let suffix = entry.count > 1 ? " (×\(entry.count))" : ""
             return "[\(shortTimestamp(entry.ts))] [\(entry.level.uppercased())] \(entry.message)\(suffix)"
         }
         .joined(separator: "\n")
+    }
+
+    private func applyLogLines(_ lines: [LogLine]) {
+        logLines = lines
+        let entries = Self.collapse(lines)
+        collapsedEntries = entries
+        exportText = makeExportText(entries)
     }
 
     var body: some View {
@@ -179,9 +188,9 @@ struct SubsystemLogsView: View {
         defer { isLoadingLogs = false }
         do {
             let response = try await appState.client.fetchHealthLogs(subsystem: selectedSubsystem)
-            logLines = response.lines
+            applyLogLines(response.lines)
         } catch {
-            logLines = []
+            applyLogLines([])
             loadError = error.localizedDescription
         }
     }

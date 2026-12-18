@@ -2,39 +2,6 @@ import Foundation
 import KotoTVCore
 import Observation
 
-enum MainTab: String, CaseIterable, Identifiable, Hashable {
-    case live
-    case epg
-    case recordings
-    case schedules
-    case serverHealth
-    case settings
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-            case .live: String(localized: "テレビ")
-            case .epg: String(localized: "番組表")
-            case .recordings: String(localized: "録画")
-            case .schedules: String(localized: "予約")
-            case .serverHealth: String(localized: "サーバーヘルス")
-            case .settings: String(localized: "設定")
-        }
-    }
-
-    var systemImage: String {
-        switch self {
-            case .live: "tv"
-            case .epg: "calendar.day.timeline.left"
-            case .recordings: "film.stack"
-            case .schedules: "calendar.badge.clock"
-            case .serverHealth: "heart.text.square"
-            case .settings: "gearshape"
-        }
-    }
-}
-
 enum ServerProbeOutcome: Equatable {
     case ready
     case needsAdminSetup(ServerEndpoint)
@@ -54,7 +21,14 @@ final class AppState {
     var activeSessions: [UserSessionInfo] = []
     var cacheStats = CacheStats()
 
-    var channels: [Channel] = []
+    var channels: [Channel] = [] {
+        didSet {
+            channelsById = Dictionary(channels.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+    }
+
+    /// O(1) lookup table kept in sync with `channels`.
+    private(set) var channelsById: [String: Channel] = [:]
     var channelsUpdatedAt: Date?
     var isLoadingChannels = false
     var channelsError: String?
@@ -69,15 +43,31 @@ final class AppState {
     var isLoadingHealth = false
     var healthError: String?
 
+    /// Incremented when the server reports an EPG sync (`epgSynced` SSE) so EPG screens can reload.
+    var epgRevision = 0
+
     var activeLiveChannel: Channel?
     var activeRecording: Recording?
 
     private(set) var client: any KotoTVClientProtocol
-    private var recordingEventsTask: Task<Void, Never>?
+
+    /// Bumped on every client rebuild; in-flight work from an older client must not publish results.
+    @ObservationIgnored private(set) var clientGeneration = 0
+    /// Single-flight handles shared by concurrent `refreshChannels` / `refreshRecordings` callers.
+    @ObservationIgnored var channelsRefreshTask: Task<Void, Never>?
+    @ObservationIgnored var recordingsRefreshTask: Task<Void, Never>?
+    /// Generation whose network result has already been applied (cache hydrate must not override it).
+    @ObservationIgnored var channelsFetchedGeneration = -1
+    @ObservationIgnored var recordingsFetchedGeneration = -1
+    /// Tail of the serialized, fire-and-forget SwiftData write chain.
+    @ObservationIgnored var cacheWriteTask: Task<Void, Never>?
+    @ObservationIgnored private var recordingEventsTask: Task<Void, Never>?
+    @ObservationIgnored private var recordingsDebounceTask: Task<Void, Never>?
 
     init(
         settings: AppSettings = AppSettings(),
         tokenStore: AuthTokenStore = AuthTokenStore(),
+        // Cheap: the SwiftData container is opened lazily on the cache actor, never on the main thread.
         cacheStore: KotoTVCacheStore = .makePersistent(),
     ) {
         self.settings = settings
@@ -101,7 +91,14 @@ final class AppState {
     }
 
     func rebuildClient() {
-        recordingEventsTask?.cancel()
+        stopRecordingEventListener()
+        clientGeneration += 1
+        channelsRefreshTask?.cancel()
+        channelsRefreshTask = nil
+        recordingsRefreshTask?.cancel()
+        recordingsRefreshTask = nil
+        isLoadingChannels = false
+        isLoadingRecordings = false
         client = Self.makeClient(for: settings, tokenStore: tokenStore)
     }
 
@@ -167,9 +164,7 @@ final class AppState {
         recordings = []
         schedules = []
         rebuildClient()
-        await hydrateFromCache()
-        await refreshAll()
-        startRecordingEventListener()
+        await startSession()
     }
 
     func enterDemoMode() async {
@@ -179,8 +174,7 @@ final class AppState {
         recordings = []
         schedules = []
         rebuildClient()
-        await hydrateFromCache()
-        await refreshAll()
+        await startSession()
     }
 
     func signOut() async {
@@ -190,7 +184,7 @@ final class AppState {
                 tokenStore.clearToken(for: endpoint)
             }
         }
-        recordingEventsTask?.cancel()
+        stopRecordingEventListener()
         currentUser = nil
         authStatus = nil
         activeSessions = []
@@ -201,11 +195,11 @@ final class AppState {
         rebuildClient()
     }
 
-    func refreshAll() async {
+    func refreshAll(includeHealth: Bool = true) async {
         async let authTask: Void = refreshAuthState()
         async let channelsTask: Void = refreshChannels()
         async let recordingsTask: Void = refreshRecordings()
-        async let healthTask: Void = refreshHealth()
+        async let healthTask: Void = includeHealth ? refreshHealth() : ()
         _ = await (authTask, channelsTask, recordingsTask, healthTask)
     }
 
@@ -249,40 +243,6 @@ final class AppState {
         return response
     }
 
-    func refreshChannels() async {
-        isLoadingChannels = true
-        channelsError = nil
-        defer { isLoadingChannels = false }
-
-        do {
-            let response = try await client.fetchChannels(type: nil)
-            channels = response.channels
-            channelsUpdatedAt = response.updatedAt
-            let key = cacheServerKey
-            await cacheStore.saveChannels(response.channels, serverKey: key)
-            await refreshCacheStats()
-        } catch {
-            channelsError = error.localizedDescription
-        }
-    }
-
-    func refreshRecordings() async {
-        isLoadingRecordings = true
-        recordingsError = nil
-        defer { isLoadingRecordings = false }
-
-        do {
-            let response = try await client.fetchRecordings()
-            recordings = response.recordings
-            schedules = response.schedules
-            let key = cacheServerKey
-            await cacheStore.saveRecordings(response, serverKey: key)
-            await refreshCacheStats()
-        } catch {
-            recordingsError = error.localizedDescription
-        }
-    }
-
     func refreshHealth() async {
         isLoadingHealth = true
         healthError = nil
@@ -311,12 +271,11 @@ final class AppState {
     }
 
     func channel(for channelId: String) -> Channel? {
-        channels.first { $0.id == channelId }
+        channelsById[channelId]
     }
 
     var recentChannels: [Channel] {
-        let lookup = Dictionary(uniqueKeysWithValues: channels.map { ($0.id, $0) })
-        return settings.recentChannelIds.compactMap { lookup[$0] }
+        settings.recentChannelIds.compactMap { channelsById[$0] }
     }
 
     func scheduleRecording(for program: Program) async throws -> RecordingSchedule {
@@ -336,21 +295,83 @@ final class AppState {
         try await client.deleteRecordingSchedule(scheduleId: schedule.id)
         await refreshRecordings()
     }
+}
 
+// MARK: - Recording Events (SSE)
+
+extension AppState {
+    /// (Re)connects the recording SSE stream. Bursts of events are debounced into one silent refresh,
+    /// `epgSynced` bumps `epgRevision`, and dropped connections reconnect with exponential backoff.
     func startRecordingEventListener() {
-        recordingEventsTask?.cancel()
-        guard !settings.isDemoMode else { return }
+        stopRecordingEventListener()
+        guard settings.hasCompletedSetup, !settings.isDemoMode else { return }
 
         let activeClient = client
         recordingEventsTask = Task { [weak self] in
-            do {
-                for try await _ in activeClient.recordingEvents() {
-                    if Task.isCancelled { break }
-                    await self?.refreshRecordings()
+            var failures = 0
+            var isReconnect = false
+            while !Task.isCancelled {
+                // Catch up on anything missed while disconnected.
+                if isReconnect { self?.scheduleRecordingsRefresh() }
+                let connectedAt = ContinuousClock.now
+                do {
+                    for try await event in activeClient.recordingEvents() {
+                        guard let self, !Task.isCancelled else { return }
+                        failures = 0
+                        handleRecordingEvent(event)
+                    }
+                } catch {
+                    AppLogger.debug("Recording SSE disconnected: \(error.localizedDescription)")
                 }
-            } catch {
-                // SSE closes naturally on background/disconnect; next manual refresh recovers.
+                guard !Task.isCancelled else { return }
+                if connectedAt.duration(to: .now) > .seconds(30) { failures = 0 }
+                failures += 1
+                isReconnect = true
+                try? await Task.sleep(for: .seconds(min(60, 1 << min(failures - 1, 6))))
             }
+        }
+    }
+
+    var isListeningForRecordingEvents: Bool {
+        recordingEventsTask != nil
+    }
+
+    func stopRecordingEventListener() {
+        recordingEventsTask?.cancel()
+        recordingEventsTask = nil
+        recordingsDebounceTask?.cancel()
+        recordingsDebounceTask = nil
+    }
+
+    /// `scenePhase == .active` hook: reconnect immediately (skipping any backoff) and catch up.
+    func sceneDidBecomeActive() {
+        guard settings.hasCompletedSetup, !settings.isDemoMode, recordingEventsTask == nil else { return }
+        startRecordingEventListener()
+        scheduleRecordingsRefresh()
+    }
+
+    /// `scenePhase == .background` hook: release the long-lived SSE connection.
+    func sceneDidEnterBackground() {
+        stopRecordingEventListener()
+    }
+
+    private func handleRecordingEvent(_ event: RecordingEvent) {
+        switch event {
+            case .epgSynced:
+                epgRevision += 1
+            case .statusChanged, .thumbnailReady, .scheduleUpdated, .ruleMatched:
+                scheduleRecordingsRefresh()
+        }
+    }
+
+    /// Trailing 400 ms debounce collapsing SSE bursts into a single silent `refreshRecordings`.
+    private func scheduleRecordingsRefresh() {
+        recordingsDebounceTask?.cancel()
+        recordingsDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            recordingsDebounceTask = nil
+            await refreshRecordings(silent: true)
         }
     }
 }

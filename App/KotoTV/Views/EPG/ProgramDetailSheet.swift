@@ -131,11 +131,7 @@ struct ProgramDetailSheet: View {
     }
 
     private var heroHeader: some View {
-        let isLive = program.isLive()
-        let dateLabel = KotoTVFormatters.shortDate(program.startAt)
-        let timeLabel = KotoTVFormatters.timeRange(start: program.startAt, end: program.endAt)
-
-        return ZStack(alignment: .bottomLeading) {
+        ZStack(alignment: .bottomLeading) {
             KotoStationBackdrop(type: channel?.type ?? .gr)
 
             LinearGradient(
@@ -144,49 +140,67 @@ struct ProgramDetailSheet: View {
                 endPoint: .bottom,
             )
 
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    if isLive {
-                        LiveDotBadge()
-                    }
-                    if let channel {
-                        Text("\(channel.type.shortLabel) \(channel.displayChannelNumber) · \(channel.name)")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.white.opacity(0.88))
-                    }
-                }
-
-                Text(program.title)
-                    .font(.title2.weight(.bold))
-                    .foregroundStyle(.white)
-
-                HStack(spacing: 8) {
-                    Text(isLive ? timeLabel : String(localized: "\(dateLabel) \(timeLabel)（\(program.durationMinutes)分）"))
-                        .font(.footnote.monospacedDigit())
-                        .foregroundStyle(KotoTheme.textSecondary)
-
-                    Spacer(minLength: 4)
-
-                    if isLive {
-                        let remaining = max(1, Int(ceil(program.endAt.timeIntervalSinceNow / 60)))
-                        KotoRemainingTimeLabel(minutes: remaining)
-                    }
-                }
-
-                if isLive {
-                    KotoProgressBar(progress: program.progress())
-                }
+            // LIVE badge / remaining time / progress stay fresh while the sheet is open.
+            TimelineView(.everyMinute) { context in
+                heroInfo(now: context.date)
             }
-            .padding(.horizontal, KotoTheme.Metrics.gutter)
-            .padding(.top, 68)
-            .padding(.bottom, 12)
         }
         .frame(minHeight: 192)
     }
 
+    private func heroInfo(now: Date) -> some View {
+        let isLive = program.isLive(at: now)
+        let dateLabel = KotoTVFormatters.shortDate(program.startAt)
+        let timeLabel = KotoTVFormatters.timeRange(start: program.startAt, end: program.endAt)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if isLive {
+                    LiveDotBadge()
+                }
+                if let channel {
+                    Text("\(channel.type.shortLabel) \(channel.displayChannelNumber) · \(channel.name)")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+            }
+
+            Text(program.title)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(.white)
+
+            HStack(spacing: 8) {
+                Text(isLive ? timeLabel : String(localized: "\(dateLabel) \(timeLabel)（\(program.durationMinutes)分）"))
+                    .font(.footnote.monospacedDigit())
+                    .foregroundStyle(KotoTheme.textSecondary)
+
+                Spacer(minLength: 4)
+
+                if isLive {
+                    let remaining = max(1, Int(ceil(program.endAt.timeIntervalSince(now) / 60)))
+                    KotoRemainingTimeLabel(minutes: remaining)
+                }
+            }
+
+            if isLive {
+                KotoProgressBar(progress: program.progress(at: now))
+            }
+        }
+        .padding(.horizontal, KotoTheme.Metrics.gutter)
+        .padding(.top, 68)
+        .padding(.bottom, 12)
+    }
+
     private var actionButtons: some View {
-        let isLive = program.isLive()
-        let canRecord = program.endAt > .now && (program.isRecordable || program.startAt > .now || isLive)
+        // "今すぐ視聴" / "今から録画" availability follows the clock while the sheet is open.
+        TimelineView(.everyMinute) { context in
+            actionButtons(now: context.date)
+        }
+    }
+
+    private func actionButtons(now: Date) -> some View {
+        let isLive = program.isLive(at: now)
+        let canRecord = program.endAt > now && (program.isRecordable || program.startAt > now || isLive)
         let isRecordingNow = existingSchedule?.status == .recording
 
         return VStack(alignment: .leading, spacing: 10) {

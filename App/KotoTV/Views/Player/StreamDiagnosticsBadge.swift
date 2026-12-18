@@ -38,7 +38,7 @@ struct StreamDiagnosticsBadge: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(KotoTheme.hairline, lineWidth: 1),
@@ -53,6 +53,41 @@ struct StreamDiagnosticsBadge: View {
             Text(value)
                 .font(.caption2.weight(.semibold).monospacedDigit())
                 .foregroundStyle(tint)
+        }
+    }
+}
+
+/// Isolated reader of `viewModel.streamInfo` so 1Hz diagnostics updates only re-evaluate this view,
+/// never `LivePlayerView.body` or the channel deck.
+struct LiveDiagnosticsOverlay: View {
+    let viewModel: LivePlayerViewModel
+    let isPortrait: Bool
+    let showControls: Bool
+
+    var body: some View {
+        if let info = viewModel.streamInfo {
+            if isPortrait {
+                VStack {
+                    Spacer()
+                    HStack {
+                        StreamDiagnosticsBadge(info: info)
+                        Spacer()
+                    }
+                    .padding(10)
+                }
+                .allowsHitTesting(false)
+            } else {
+                VStack {
+                    HStack {
+                        StreamDiagnosticsBadge(info: info)
+                        Spacer()
+                    }
+                    .padding(.top, showControls ? 86 : 20)
+                    .padding(.horizontal, KotoTheme.Metrics.gutter)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+            }
         }
     }
 }

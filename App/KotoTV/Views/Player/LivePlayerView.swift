@@ -38,17 +38,11 @@ struct LivePlayerView: View {
     var body: some View {
         GeometryReader { proxy in
             let portraitPhone = isPortraitCompact(proxy.size) && !isForcedFullscreen
-            Group {
-                if portraitPhone {
-                    portraitPhoneLayout
-                } else {
-                    theaterLayout(canExitFullscreen: isForcedFullscreen || isPhoneDevice)
-                }
-            }
-            #if os(iOS)
-            .statusBarHidden(!portraitPhone && !showControls)
-            .persistentSystemOverlays(!portraitPhone && !showControls ? .hidden : .automatic)
-            #endif
+            playerLayout(portrait: portraitPhone, width: proxy.size.width)
+                #if os(iOS)
+                .statusBarHidden(!portraitPhone && !showControls)
+                .persistentSystemOverlays(!portraitPhone && !showControls ? .hidden : .automatic)
+                #endif
         }
         .playerInteractiveDismiss(
             allowVerticalPullDown: !showZappingDrawer,
@@ -59,8 +53,12 @@ struct LivePlayerView: View {
         .frame(minWidth: 820, minHeight: 500)
         #endif
         .onAppear {
+            viewModel.setDiagnosticsEnabled(showDiagnostics)
             viewModel.start()
             scheduleAutoHide()
+        }
+        .onChange(of: showDiagnostics) { _, enabled in
+            viewModel.setDiagnosticsEnabled(enabled)
         }
         .onDisappear {
             hideControlsTask?.cancel()
@@ -103,82 +101,39 @@ struct LivePlayerView: View {
         #endif
     }
 
-    private var portraitPhoneLayout: some View {
+    /// Single view tree for both layouts: the `NativeVideoPlayerView` keeps its structural identity when the
+    /// device rotates or fullscreen toggles, so `AVPlayerViewController` (and PiP) is never re-created.
+    private func playerLayout(portrait: Bool, width: CGFloat) -> some View {
         VStack(spacing: 0) {
-            ZStack {
-                Color.black
+            videoStage(portrait: portrait)
+                .frame(maxWidth: .infinity, maxHeight: portrait ? width * 9 / 16 : .infinity)
 
-                NativeVideoPlayerView(
-                    player: viewModel.player,
-                    showsPlaybackControls: false,
+            if portrait {
+                LivePlayerPortraitDeckView(
+                    channel: liveChannel,
+                    channels: appState.channels,
+                    onSelectChannel: selectChannel,
                 )
-                .contentShape(Rectangle())
-                .onTapGesture { toggleControls() }
-
-                if case .starting = viewModel.state {
-                    loadingOverlay
-                }
-
-                if case let .failed(message) = viewModel.state {
-                    errorOverlay(message)
-                }
-
-                if showControls {
-                    LivePlayerPortraitStageOverlay(
-                        codec: viewModel.codec,
-                        quality: viewModel.quality,
-                        isPaused: viewModel.isPaused,
-                        isMuted: viewModel.isMuted,
-                        showDiagnostics: showDiagnostics,
-                        onClose: closePlayer,
-                        onEnterFullscreen: enterFullscreen,
-                        onSelectQuality: selectQuality,
-                        onSelectCodec: selectCodec,
-                        onToggleDiagnostics: toggleDiagnostics,
-                        onTogglePlayPause: togglePlayPause,
-                        onToggleMute: toggleMute,
-                    )
-                    .transition(.opacity.animation(.easeInOut(duration: 0.2)))
-                }
-
-                if showDiagnostics, let info = viewModel.streamInfo {
-                    VStack {
-                        Spacer()
-                        HStack {
-                            StreamDiagnosticsBadge(info: info)
-                            Spacer()
-                        }
-                        .padding(10)
-                    }
-                    .allowsHitTesting(false)
-                }
             }
-            .aspectRatio(16 / 9, contentMode: .fit)
-
-            LivePlayerPortraitDeckView(
-                channel: liveChannel,
-                channels: appState.channels,
-                onSelectChannel: selectChannel,
-            )
         }
         .background(Color.black.ignoresSafeArea())
     }
 
-    private func theaterLayout(canExitFullscreen: Bool) -> some View {
+    private func videoStage(portrait: Bool) -> some View {
         ZStack {
-            Color.black.ignoresSafeArea()
+            Color.black.ignoresSafeArea(edges: portrait ? [] : .all)
 
             NativeVideoPlayerView(
                 player: viewModel.player,
                 showsPlaybackControls: false,
             )
-            .ignoresSafeArea()
+            .ignoresSafeArea(edges: portrait ? [] : .all)
             #if !os(tvOS)
             .contentShape(Rectangle())
             .onTapGesture { toggleControls() }
             #endif
 
-            if case .starting = viewModel.state {
+            if viewModel.showsLoading {
                 loadingOverlay
             }
 
@@ -186,45 +141,59 @@ struct LivePlayerView: View {
                 errorOverlay(message)
             }
 
-            if showControls {
-                LivePlayerControlsOverlay(
-                    channel: liveChannel,
-                    codec: viewModel.codec,
-                    quality: viewModel.quality,
-                    isPaused: viewModel.isPaused,
-                    isMuted: viewModel.isMuted,
-                    showDiagnostics: showDiagnostics,
-                    onClose: closePlayer,
-                    onExitFullscreen: canExitFullscreen ? { exitFullscreen() } : nil,
-                    onSelectQuality: selectQuality,
-                    onSelectCodec: selectCodec,
-                    onToggleDiagnostics: toggleDiagnostics,
-                    onToggleZapping: {
-                        withAnimation(.snappy) { showZappingDrawer.toggle() }
-                    },
-                    onZap: zap(offset:),
-                    onTogglePlayPause: togglePlayPause,
-                    onToggleMute: toggleMute,
-                )
-                .transition(.opacity.animation(.easeInOut(duration: 0.22)))
+            // Controls stay in the tree and are faded, so AirPlay picker / Menus are not re-created per toggle.
+            controlsOverlay(portrait: portrait)
+                .opacity(showControls ? 1 : 0)
+                .allowsHitTesting(showControls)
+                .accessibilityHidden(!showControls)
+
+            if showDiagnostics {
+                LiveDiagnosticsOverlay(viewModel: viewModel, isPortrait: portrait, showControls: showControls)
             }
 
-            if showDiagnostics, let info = viewModel.streamInfo {
-                VStack {
-                    HStack {
-                        StreamDiagnosticsBadge(info: info)
-                        Spacer()
-                    }
-                    .padding(.top, showControls ? 86 : 20)
-                    .padding(.horizontal, KotoTheme.Metrics.gutter)
-                    Spacer()
-                }
-                .allowsHitTesting(false)
-            }
-
-            if showZappingDrawer {
+            if showZappingDrawer, !portrait {
                 zappingDrawerBackdrop
             }
+        }
+    }
+
+    @ViewBuilder
+    private func controlsOverlay(portrait: Bool) -> some View {
+        if portrait {
+            LivePlayerPortraitStageOverlay(
+                codec: viewModel.codec,
+                quality: viewModel.quality,
+                isPaused: viewModel.isPaused,
+                isMuted: viewModel.isMuted,
+                showDiagnostics: showDiagnostics,
+                onClose: closePlayer,
+                onEnterFullscreen: enterFullscreen,
+                onSelectQuality: selectQuality,
+                onSelectCodec: selectCodec,
+                onToggleDiagnostics: toggleDiagnostics,
+                onTogglePlayPause: togglePlayPause,
+                onToggleMute: toggleMute,
+            )
+        } else {
+            LivePlayerControlsOverlay(
+                channel: liveChannel,
+                codec: viewModel.codec,
+                quality: viewModel.quality,
+                isPaused: viewModel.isPaused,
+                isMuted: viewModel.isMuted,
+                showDiagnostics: showDiagnostics,
+                onClose: closePlayer,
+                onExitFullscreen: (isForcedFullscreen || isPhoneDevice) ? { exitFullscreen() } : nil,
+                onSelectQuality: selectQuality,
+                onSelectCodec: selectCodec,
+                onToggleDiagnostics: toggleDiagnostics,
+                onToggleZapping: {
+                    withAnimation(.snappy) { showZappingDrawer.toggle() }
+                },
+                onZap: zap(offset:),
+                onTogglePlayPause: togglePlayPause,
+                onToggleMute: toggleMute,
+            )
         }
     }
 
@@ -360,9 +329,7 @@ private extension LivePlayerView {
         hideControlsTask = Task {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled, !showZappingDrawer, !viewModel.isPaused else { return }
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
-            }
+            withAnimation(.easeInOut(duration: 0.25)) { showControls = false }
         }
     }
 

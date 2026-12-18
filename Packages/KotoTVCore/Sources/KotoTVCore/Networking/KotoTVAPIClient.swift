@@ -24,6 +24,12 @@ public final class KotoTVAPIClient: KotoTVClientProtocol, @unchecked Sendable {
         encoder = KotoTVDateCoding.makeEncoder()
     }
 
+    deinit {
+        // URLSession retains its delegate/queues until invalidated; release it with the client.
+        // In-flight SSE streams are cancelled by their own `onTermination` handlers.
+        sseSession.finishTasksAndInvalidate()
+    }
+
     public var bearerAccessToken: String? {
         currentToken()
     }
@@ -215,7 +221,9 @@ public final class KotoTVAPIClient: KotoTVClientProtocol, @unchecked Sendable {
             headers: defaultHeaders(),
             requestModifier: { $0.timeoutInterval = timeout },
         )
-        let response = await dataRequest.serializingData(emptyResponseCodes: [200, 204, 205]).response
+        let response = await dataRequest
+            .serializingData(automaticallyCancelling: true, emptyResponseCodes: [200, 204, 205])
+            .response
         try validate(response: response.response, data: response.data, error: response.error)
     }
 
@@ -229,12 +237,14 @@ public final class KotoTVAPIClient: KotoTVClientProtocol, @unchecked Sendable {
             headers: defaultHeaders(),
             requestModifier: { $0.timeoutInterval = timeout },
         )
-        let response = await dataRequest.serializingData(emptyResponseCodes: [200, 204, 205]).response
+        let response = await dataRequest
+            .serializingData(automaticallyCancelling: true, emptyResponseCodes: [200, 204, 205])
+            .response
         try validate(response: response.response, data: response.data, error: response.error)
     }
 
     private func decodeResponse<T: Decodable & Sendable>(_ request: DataRequest) async throws -> T {
-        let response = await request.serializingData().response
+        let response = await request.serializingData(automaticallyCancelling: true).response
         try validate(response: response.response, data: response.data, error: response.error)
 
         guard let data = response.data else {

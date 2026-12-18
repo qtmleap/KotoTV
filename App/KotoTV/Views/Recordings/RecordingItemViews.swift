@@ -141,7 +141,6 @@ struct RecordingCardView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(KotoTheme.hairline, lineWidth: 1),
         )
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 6)
     }
 }
 
@@ -176,9 +175,11 @@ struct RecordingScheduleRowView: View {
                     .foregroundStyle(KotoTheme.textTertiary)
 
                 if schedule.status == .recording {
-                    let total = max(1, schedule.endAt.timeIntervalSince(schedule.startAt))
-                    let elapsed = max(0, min(total, Date.now.timeIntervalSince(schedule.startAt)))
-                    KotoProgressBar(progress: elapsed / total)
+                    TimelineView(.everyMinute) { context in
+                        let total = max(1, schedule.endAt.timeIntervalSince(schedule.startAt))
+                        let elapsed = max(0, min(total, context.date.timeIntervalSince(schedule.startAt)))
+                        KotoProgressBar(progress: elapsed / total)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

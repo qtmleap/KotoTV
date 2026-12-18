@@ -10,7 +10,6 @@ struct QuickConnectOTPSheet: View {
     @State private var rawCode = ""
     @State private var isSubmitting = false
     @State private var errorMessage: String?
-    @State private var caretVisible = true
     @FocusState private var isInputFocused: Bool
 
     private var digits: [Character] {
@@ -110,17 +109,6 @@ struct QuickConnectOTPSheet: View {
         .onAppear {
             isInputFocused = true
         }
-        .task(id: isInputFocused) {
-            guard isInputFocused else {
-                caretVisible = false
-                return
-            }
-            caretVisible = true
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(530))
-                caretVisible.toggle()
-            }
-        }
     }
 
     private var otpInputField: some View {
@@ -193,10 +181,7 @@ struct QuickConnectOTPSheet: View {
                     .foregroundStyle(.white)
                     .contentTransition(.numericText())
             } else if isActive {
-                Capsule()
-                    .fill(KotoTheme.signalBlue)
-                    .frame(width: 2, height: 22)
-                    .opacity(caretVisible ? 1 : 0)
+                BlinkingCaret()
             }
         }
         .frame(width: 44, height: 54)
@@ -218,5 +203,23 @@ struct QuickConnectOTPSheet: View {
             }
             isSubmitting = false
         }
+    }
+}
+
+/// Blinking text caret. Owns its blink state so the 2Hz toggle never re-evaluates the whole OTP sheet.
+private struct BlinkingCaret: View {
+    @State private var isVisible = true
+
+    var body: some View {
+        Capsule()
+            .fill(KotoTheme.signalBlue)
+            .frame(width: 2, height: 22)
+            .opacity(isVisible ? 1 : 0)
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(530))
+                    isVisible.toggle()
+                }
+            }
     }
 }

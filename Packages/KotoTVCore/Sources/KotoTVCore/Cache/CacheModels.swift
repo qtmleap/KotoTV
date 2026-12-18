@@ -3,6 +3,8 @@ import SwiftData
 
 @Model
 public final class CachedChannelRecord {
+    #Index<CachedChannelRecord>([\.serverKey], [\.serverKey, \.sortIndex])
+
     @Attribute(.unique) public var compositeKey: String
     public var serverKey: String
     public var channelId: String
@@ -28,6 +30,13 @@ public final class CachedChannelRecord {
 
 @Model
 public final class CachedProgramRecord {
+    #Index<CachedProgramRecord>(
+        [\.serverKey],
+        [\.serverKey, \.startAt],
+        [\.serverKey, \.endAt],
+        [\.serverKey, \.channelId, \.startAt],
+    )
+
     @Attribute(.unique) public var compositeKey: String
     public var serverKey: String
     public var channelId: String
@@ -59,6 +68,8 @@ public final class CachedProgramRecord {
 
 @Model
 public final class CachedRecordingRecord {
+    #Index<CachedRecordingRecord>([\.serverKey], [\.serverKey, \.startedAt])
+
     @Attribute(.unique) public var compositeKey: String
     public var serverKey: String
     public var recordingId: String
@@ -84,6 +95,8 @@ public final class CachedRecordingRecord {
 
 @Model
 public final class CachedScheduleRecord {
+    #Index<CachedScheduleRecord>([\.serverKey], [\.serverKey, \.startAt])
+
     @Attribute(.unique) public var compositeKey: String
     public var serverKey: String
     public var scheduleId: String
@@ -104,6 +117,67 @@ public final class CachedScheduleRecord {
         self.startAt = startAt
         self.payload = payload
         self.updatedAt = updatedAt
+    }
+}
+
+/// Schema and on-disk file helpers shared by `KotoTVCacheStore`.
+enum KotoTVCacheSchema {
+    static let storeName = "KotoTVCache"
+
+    static var schema: Schema {
+        Schema([
+            CachedChannelRecord.self,
+            CachedProgramRecord.self,
+            CachedRecordingRecord.self,
+            CachedScheduleRecord.self,
+        ])
+    }
+
+    static func makeInMemoryContainer() -> ModelContainer {
+        let schema = schema
+        let config = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+        do {
+            return try ModelContainer(for: schema, configurations: [config])
+        } catch {
+            fatalError("Unable to initialize in-memory SwiftData ModelContainer: \(error)")
+        }
+    }
+
+    /// Opens the on-disk cache. Returns the SQLite URL, or `nil` when it fell back to in-memory storage.
+    static func openPersistentContainer() -> (ModelContainer, URL?) {
+        let schema = schema
+        let config = ModelConfiguration(storeName, schema: schema, isStoredInMemoryOnly: false)
+        do {
+            return try (ModelContainer(for: schema, configurations: [config]), config.url)
+        } catch {
+            // The store is a disposable cache: wipe an incompatible/corrupt file (e.g. after a schema or
+            // index change) and retry once instead of silently degrading to an in-memory cache forever.
+            AppLogger.warning("SwiftData cache open failed, recreating store: \(error.localizedDescription)")
+            removeStoreFiles(at: config.url)
+            if let container = try? ModelContainer(for: schema, configurations: [config]) {
+                return (container, config.url)
+            }
+            AppLogger.warning("Failed to open persistent SwiftData store, using in-memory cache")
+            return (makeInMemoryContainer(), nil)
+        }
+    }
+
+    /// SQLite main file plus its `-wal` / `-shm` companions.
+    static func storeFileURLs(for url: URL) -> [URL] {
+        [url, URL(fileURLWithPath: url.path + "-wal"), URL(fileURLWithPath: url.path + "-shm")]
+    }
+
+    static func storeFileBytes(at url: URL) -> Int64 {
+        storeFileURLs(for: url).reduce(Int64(0)) { total, fileURL in
+            let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value
+            return total + (size ?? 0)
+        }
+    }
+
+    static func removeStoreFiles(at url: URL) {
+        for fileURL in storeFileURLs(for: url) {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
     }
 }
 

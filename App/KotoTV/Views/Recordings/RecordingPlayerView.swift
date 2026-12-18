@@ -42,6 +42,8 @@ struct RecordingPlayerView: View {
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.white.opacity(0.85))
                 }
+            } else if viewModel.isBuffering, case .playing = viewModel.state {
+                ProgressView().controlSize(.large).tint(.white)
             }
 
             if case let .failed(message) = viewModel.state {
@@ -212,26 +214,7 @@ struct RecordingPlayerView: View {
 
     private var bottomControls: some View {
         VStack(spacing: 14) {
-            if viewModel.durationSec > 0 {
-                VStack(spacing: 6) {
-                    Slider(
-                        value: Binding(
-                            get: { viewModel.currentTimeSec },
-                            set: { viewModel.seek(to: $0) },
-                        ),
-                        in: 0 ... max(viewModel.durationSec, 1),
-                    )
-                    .tint(.white)
-
-                    HStack {
-                        Text(KotoTVFormatters.durationLabel(seconds: viewModel.currentTimeSec))
-                        Spacer()
-                        Text(KotoTVFormatters.durationLabel(seconds: viewModel.durationSec))
-                    }
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(KotoTheme.textSecondary)
-                }
-            }
+            RecordingScrubberView(viewModel: viewModel)
 
             HStack(spacing: 16) {
                 #if os(iOS)
@@ -304,9 +287,7 @@ struct RecordingPlayerView: View {
         hideTask = Task {
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled, !viewModel.isPaused else { return }
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
-            }
+            withAnimation(.easeInOut(duration: 0.2)) { showControls = false }
         }
     }
 

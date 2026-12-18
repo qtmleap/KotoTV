@@ -13,7 +13,12 @@ final class LivePlayerViewModel {
         case failed(String)
     }
 
-    let player = AVPlayer()
+    /// Created lazily so throwaway view-models (SwiftUI re-running `State(initialValue:)`) stay cheap.
+    @ObservationIgnored lazy var player: AVPlayer = {
+        let player = AVPlayer()
+        player.automaticallyWaitsToMinimizeStalling = true
+        return player
+    }()
 
     var currentChannel: Channel
     var codec: StreamCodec
@@ -22,13 +27,25 @@ final class LivePlayerViewModel {
     var streamInfo: StreamInfo?
     var isMuted = false
     var isPaused = false
+    /// True while AVPlayer is waiting to play at the requested rate (initial buffering / stall).
+    var isBuffering = false
+
+    /// Spinner should be visible while (re)starting or while the player is stalled.
+    var showsLoading: Bool {
+        state == .starting || (state == .playing && isBuffering)
+    }
 
     private let client: any KotoTVClientProtocol
     private var activeSessionId: String?
+    private var pendingRelease: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
     private var sseTask: Task<Void, Never>?
-    private var bufferTimerTask: Task<Void, Never>?
     private var statusObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
+    private var diagnosticsEnabled = false
+    private var isAudioSessionActive = false
+
+    private static let zapDebounce: Duration = .milliseconds(280)
 
     init(
         channel: Channel,
@@ -40,33 +57,23 @@ final class LivePlayerViewModel {
         self.client = client
         self.codec = codec
         self.quality = quality
-        configureAudioSession()
-        player.automaticallyWaitsToMinimizeStalling = true
     }
 
     func start() {
-        let targetChannel = currentChannel
-        let targetCodec = codec
-        let targetQuality = quality
-
-        startTask?.cancel()
-        startTask = Task { [weak self] in
-            guard let self else { return }
-            await bootStream(channel: targetChannel, codec: targetCodec, quality: targetQuality)
-        }
+        launch(debounce: nil)
     }
 
     func switchChannel(_ channel: Channel) {
         guard channel.id != currentChannel.id || state != .playing else { return }
         currentChannel = channel
-        start()
+        launch(debounce: Self.zapDebounce)
     }
 
     func updateStreamProfile(codec newCodec: StreamCodec, quality newQuality: StreamQuality) {
         guard codec != newCodec || quality != newQuality else { return }
         codec = newCodec
         quality = newQuality
-        start()
+        launch(debounce: nil)
     }
 
     func togglePlayPause() {
@@ -84,12 +91,29 @@ final class LivePlayerViewModel {
         player.isMuted = isMuted
     }
 
+    /// Diagnostics SSE is only connected while the overlay is visible.
+    func setDiagnosticsEnabled(_ enabled: Bool) {
+        guard diagnosticsEnabled != enabled else { return }
+        diagnosticsEnabled = enabled
+        if enabled {
+            if let sessionId = activeSessionId {
+                listenStreamDiagnostics(sessionId: sessionId)
+            }
+        } else {
+            sseTask?.cancel()
+            sseTask = nil
+            streamInfo = nil
+        }
+    }
+
     func stopAndRelease() {
         startTask?.cancel()
         sseTask?.cancel()
-        bufferTimerTask?.cancel()
+        sseTask = nil
         statusObservation?.invalidate()
         statusObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
 
@@ -101,19 +125,59 @@ final class LivePlayerViewModel {
             }
         }
         state = .idle
+        isBuffering = false
         streamInfo = nil
+        if isAudioSessionActive {
+            isAudioSessionActive = false
+            PlayerAudioSession.deactivate()
+        }
     }
 
     // MARK: - Internal Stream Lifecycle
 
+    private func launch(debounce: Duration?) {
+        if !isAudioSessionActive {
+            isAudioSessionActive = PlayerAudioSession.activate()
+        }
+        observeTimeControlStatus()
+
+        let targetChannel = currentChannel
+        let targetCodec = codec
+        let targetQuality = quality
+
+        startTask?.cancel()
+        // Stale callbacks from the outgoing item must not overwrite the new state.
+        statusObservation?.invalidate()
+        statusObservation = nil
+        state = .starting
+
+        startTask = Task { [weak self] in
+            if let debounce {
+                do {
+                    try await Task.sleep(for: debounce)
+                    try Task.checkCancellation()
+                } catch {
+                    return
+                }
+            }
+            guard let self else { return }
+            await bootStream(channel: targetChannel, codec: targetCodec, quality: targetQuality)
+        }
+    }
+
     private func bootStream(channel: Channel, codec: StreamCodec, quality: StreamQuality) async {
-        await releaseCurrentSessionOnly()
+        // Keep the last video frame on screen (no `replaceCurrentItem(nil)`); only silence the old stream.
+        sseTask?.cancel()
+        sseTask = nil
+        player.pause()
+        detachCurrentSession()
         state = .starting
         streamInfo = nil
         isPaused = false
 
         do {
-            let response = try await client.startLiveStream(
+            try Task.checkCancellation()
+            let response = try await startLiveStreamRetryingOnTunerShortage(
                 channelId: channel.id,
                 codec: codec,
                 quality: quality,
@@ -133,32 +197,16 @@ final class LivePlayerViewModel {
             let asset = AVURLAsset(url: playlistURL)
             let item = AVPlayerItem(asset: asset)
             item.preferredForwardBufferDuration = 4.0
-
-            statusObservation?.invalidate()
-            statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    switch observedItem.status {
-                        case .readyToPlay:
-                            state = .playing
-                        case .failed:
-                            let message = observedItem.error?.localizedDescription
-                                ?? String(localized: "HLSの再生に失敗しました。")
-                            state = .failed(message)
-                        case .unknown:
-                            break
-                        @unknown default:
-                            break
-                    }
-                }
-            }
+            observeStatus(of: item)
 
             player.replaceCurrentItem(with: item)
             player.isMuted = isMuted
             player.play()
             state = .playing
 
-            listenStreamDiagnostics(sessionId: response.sessionId)
+            if diagnosticsEnabled {
+                listenStreamDiagnostics(sessionId: response.sessionId)
+            }
         } catch {
             if !Task.isCancelled {
                 state = .failed(error.localizedDescription)
@@ -166,17 +214,80 @@ final class LivePlayerViewModel {
         }
     }
 
-    private func releaseCurrentSessionOnly() async {
-        sseTask?.cancel()
-        bufferTimerTask?.cancel()
-        statusObservation?.invalidate()
-        statusObservation = nil
-        player.pause()
-        player.replaceCurrentItem(with: nil)
+    /// Releases the previous server session in the background (fire-and-forget) so the new start request
+    /// does not wait on the DELETE round trip.
+    private func detachCurrentSession() {
+        guard let oldSession = activeSessionId else { return }
+        activeSessionId = nil
+        let clientToRelease = client
+        pendingRelease = Task.detached {
+            try? await clientToRelease.releaseStream(sessionId: oldSession)
+        }
+    }
 
-        if let oldSession = activeSessionId {
-            activeSessionId = nil
-            try? await client.releaseStream(sessionId: oldSession)
+    /// If the server rejects the new session (e.g. no free tuner while the old session is still being torn down),
+    /// wait for the pending release to complete and retry once.
+    private func startLiveStreamRetryingOnTunerShortage(
+        channelId: String,
+        codec: StreamCodec,
+        quality: StreamQuality,
+    ) async throws -> StartStreamResponse {
+        do {
+            let response = try await client.startLiveStream(channelId: channelId, codec: codec, quality: quality)
+            pendingRelease = nil
+            return response
+        } catch let error where pendingRelease != nil && Self.isTunerShortage(error) {
+            await pendingRelease?.value
+            pendingRelease = nil
+            try Task.checkCancellation()
+            return try await client.startLiveStream(channelId: channelId, codec: codec, quality: quality)
+        }
+    }
+
+    private static func isTunerShortage(_ error: any Error) -> Bool {
+        guard let apiError = error as? KotoTVAPIError else { return false }
+        switch apiError {
+            case .streamUnavailable:
+                return true
+            case let .httpStatus(code, message):
+                if [409, 423, 429, 500, 503].contains(code) { return true }
+                let lowered = message?.lowercased() ?? ""
+                return lowered.contains("tuner") || lowered.contains("チューナー")
+            default:
+                return false
+        }
+    }
+
+    private func observeStatus(of item: AVPlayerItem) {
+        statusObservation?.invalidate()
+        statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+            let status = observedItem.status
+            let failureMessage = observedItem.error?.localizedDescription
+            let itemId = ObjectIdentifier(observedItem)
+            Task { @MainActor [weak self] in
+                guard let self, player.currentItem.map(ObjectIdentifier.init) == itemId else { return }
+                switch status {
+                    case .readyToPlay:
+                        state = .playing
+                    case .failed:
+                        state = .failed(failureMessage ?? String(localized: "HLSの再生に失敗しました。"))
+                    case .unknown:
+                        break
+                    @unknown default:
+                        break
+                }
+            }
+        }
+    }
+
+    private func observeTimeControlStatus() {
+        guard timeControlObservation == nil else { return }
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observed, _ in
+            let waiting = observed.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            Task { @MainActor [weak self] in
+                guard let self, isBuffering != waiting else { return }
+                isBuffering = waiting
+            }
         }
     }
 
@@ -187,10 +298,8 @@ final class LivePlayerViewModel {
             do {
                 for try await info in activeClient.streamInfoEvents(sessionId: sessionId) {
                     if Task.isCancelled { break }
-                    await MainActor.run {
-                        guard let self else { return }
-                        self.streamInfo = info.withClientBuffer(self.currentBufferSeconds())
-                    }
+                    guard let self else { return }
+                    streamInfo = info.withClientBuffer(currentBufferSeconds())
                 }
             } catch {
                 // Stream diagnostics are best-effort; never interrupt video playback.
@@ -208,17 +317,5 @@ final class LivePlayerViewModel {
         let loadedEnd = (range.start + range.duration).seconds
         guard current.isFinite, loadedEnd.isFinite else { return 0 }
         return max(0, loadedEnd - current)
-    }
-
-    private func configureAudioSession() {
-        #if os(iOS) || os(tvOS)
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .moviePlayback)
-            try session.setActive(true)
-        } catch {
-            // Non-fatal on simulator or restricted environments.
-        }
-        #endif
     }
 }

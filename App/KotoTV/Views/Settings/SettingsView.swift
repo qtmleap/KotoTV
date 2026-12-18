@@ -11,7 +11,7 @@ struct SettingsView: View {
     @State private var showClearCacheConfirmation = false
     @State private var showSignOutConfirmation = false
 
-    private let appInfo = AppInfo()
+    @MainActor private static let appInfo = AppInfo()
 
     var body: some View {
         @Bindable var settings = appState.settings
@@ -159,12 +159,12 @@ struct SettingsView: View {
             .listRowBackground(KotoTheme.surface)
             #else
             Section("バージョン情報") {
-                if let version = appInfo.version {
+                if let version = Self.appInfo.version {
                     LabeledContent("バージョン") {
                         Text(version).font(.body.monospacedDigit())
                     }
                 }
-                if let build = appInfo.build {
+                if let build = Self.appInfo.build {
                     LabeledContent("ビルド番号") {
                         Text(build).font(.body.monospacedDigit())
                     }
@@ -237,7 +237,13 @@ struct SettingsView: View {
             )
         }
         .task {
-            await appState.refreshCacheStats()
+            async let statsTask: Void = appState.refreshCacheStats()
+            if appState.health == nil {
+                async let healthTask: Void = appState.refreshHealth()
+                _ = await (statsTask, healthTask)
+            } else {
+                await statsTask
+            }
         }
     }
 

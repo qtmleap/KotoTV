@@ -318,7 +318,7 @@ private extension ServerAuthStepView {
         do {
             let initiated = try await authClient.initiateQuickConnect(device: DeviceIdentity.current())
             quickConnect = initiated
-            quickConnectStatus = .pending
+            if quickConnectStatus != .pending { quickConnectStatus = .pending }
             isInitiatingQC = false
             startPolling(secret: initiated.secret)
         } catch {
@@ -338,7 +338,7 @@ private extension ServerAuthStepView {
                 do {
                     let status = try await client.pollQuickConnectStatus(secret: secret)
                     consecutiveErrors = 0
-                    quickConnectStatus = status.status
+                    if quickConnectStatus != status.status { quickConnectStatus = status.status }
                     switch status.status {
                         case .authorized:
                             let tokenResponse = try await client.exchangeQuickConnect(secret: secret)

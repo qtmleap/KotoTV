@@ -26,21 +26,21 @@ public enum KotoTVDateCoding {
         return encoder
     }
 
+    /// Shared, immutable (Sendable) ISO8601 styles. Reused across threads without locking, avoiding the
+    /// per-call `ISO8601DateFormatter` allocation that dominated EPG/recording decode time.
+    /// Accepts `Z`, `+09:00`, and `+0900` offsets; formatting always emits UTC (`Z`).
+    private static let fractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let standardStyle = Date.ISO8601FormatStyle()
+
     public static func parseISO8601(_ string: String) -> Date? {
-        let fractional = ISO8601DateFormatter()
-        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractional.date(from: string) {
+        if let date = try? fractionalStyle.parse(string) {
             return date
         }
-        let standard = ISO8601DateFormatter()
-        standard.formatOptions = [.withInternetDateTime]
-        return standard.date(from: string)
+        return try? standardStyle.parse(string)
     }
 
     public static func formatISO8601(_ date: Date) -> String {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.string(from: date)
+        fractionalStyle.format(date)
     }
 }
 

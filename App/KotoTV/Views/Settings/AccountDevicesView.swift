@@ -202,14 +202,18 @@ struct AccountDevicesView: View {
         .padding(.vertical, 2)
     }
 
+    private static let relativeFormatter: RelativeDateTimeFormatter = {
+        let formatter = RelativeDateTimeFormatter()
+        formatter.locale = .current
+        formatter.unitsStyle = .short
+        return formatter
+    }()
+
     private func relativeLastUsed(_ date: Date) -> String {
         if abs(date.timeIntervalSinceNow) < 60 {
             return String(localized: "オンライン")
         }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = .current
-        formatter.unitsStyle = .short
-        let relative = formatter.localizedString(for: date, relativeTo: .now)
+        let relative = Self.relativeFormatter.localizedString(for: date, relativeTo: .now)
         return String(localized: "最終利用 \(relative)")
     }
 
