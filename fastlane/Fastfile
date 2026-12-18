@@ -128,15 +128,30 @@ def build_for_appstore(api_key:, build_number:, readonly_match: true)
   xcargs << "MARKETING_VERSION=#{marketing_version}" unless marketing_version.empty?
 
   begin
-    update_code_signing_settings(
-      path: XCODEPROJ,
-      targets: [SCHEME],
-      use_automatic_signing: false,
-      team_id: TEAM_ID,
-      code_sign_identity: "Apple Distribution",
-      profile_name: profile_name,
-      bundle_identifier: APP_IDENTIFIER
-    )
+    pbx = File.read(pbxproj_path)
+    release_block_re = /(AE0000040000000000000001 \/\* Release \*\/ = \{.*?buildSettings = \{)(.*?)(\n\t\t\t\};)/m
+    UI.user_error!("KotoTV Release buildSettings block not found in project.pbxproj") unless pbx.match?(release_block_re)
+
+    patched = pbx.sub(release_block_re) do
+      head = Regexp.last_match(1)
+      body = Regexp.last_match(2)
+      tail = Regexp.last_match(3)
+
+      body = body.gsub(/^\t\t\t\tCODE_SIGN_STYLE = .*?;\n/, "")
+      body = body.gsub(/^\t\t\t\t"?CODE_SIGN_IDENTITY(?:\[[^\]]+\])?"? = .*?;\n/, "")
+      body = body.gsub(/^\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = .*?;\n/, "")
+      body = body.gsub(/^\t\t\t\tDEVELOPMENT_TEAM = .*?;\n/, "")
+
+      signing_lines = [
+        "\n\t\t\t\tCODE_SIGN_STYLE = Manual;",
+        "\n\t\t\t\t\"CODE_SIGN_IDENTITY[sdk=iphoneos*]\" = \"Apple Distribution\";",
+        "\n\t\t\t\tDEVELOPMENT_TEAM = #{TEAM_ID};",
+        "\n\t\t\t\tPROVISIONING_PROFILE_SPECIFIER = \"#{profile_name}\";"
+      ].join
+
+      "#{head}#{signing_lines}#{body}#{tail}"
+    end
+    File.write(pbxproj_path, patched)
 
     build_app(
       project: XCODEPROJ,
@@ -147,6 +162,7 @@ def build_for_appstore(api_key:, build_number:, readonly_match: true)
       xcargs: xcargs.join(" "),
       export_options: {
         signingStyle: "manual",
+        teamID: TEAM_ID,
         provisioningProfiles: { APP_IDENTIFIER => profile_name }
       },
       output_directory: "build",
