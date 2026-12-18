@@ -39,6 +39,7 @@ jobs:
   deploy:
     name: Deploy to TestFlight
     runs-on: macos-15
+    environment: testflight
     timeout-minutes: 45
 
     steps:
@@ -53,27 +54,52 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
+      - name: Mint Short-Lived Match Token (GitHub App)
+        id: match-token
+        if: ${{ secrets.TESTFLIGHT_MATCH_APP_CLIENT_ID != '' && secrets.TESTFLIGHT_MATCH_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ secrets.TESTFLIGHT_MATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TESTFLIGHT_MATCH_APP_PRIVATE_KEY }}
+          owner: qtmleap
+          repositories: match
+          permission-contents: ${{ github.event.inputs.allow_match_create == 'true' && 'write' || 'read' }}
+          skip-token-revoke: "false"
+
+      - name: Mint Short-Lived QuantumLeap Token (GitHub App)
+        id: quantumleap-token
+        if: ${{ secrets.TESTFLIGHT_MATCH_APP_CLIENT_ID != '' && secrets.TESTFLIGHT_MATCH_APP_PRIVATE_KEY != '' }}
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1
+        with:
+          client-id: ${{ secrets.TESTFLIGHT_MATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TESTFLIGHT_MATCH_APP_PRIVATE_KEY }}
+          owner: qtmleap
+          repositories: QuantumLeap
+          permission-contents: read
+          skip-token-revoke: "false"
+
+      - name: Configure QuantumLeap SPM Access
+        env:
+          SPM_TOKEN: ${{ steps.quantumleap-token.outputs.token || secrets.QUANTUMLEAP_READ_TOKEN || secrets.MATCH_GIT_TOKEN }}
+        run: |
+          if [ -n "$SPM_TOKEN" ]; then
+            git config --global url."https://x-access-token:${SPM_TOKEN}@github.com/qtmleap/QuantumLeap".insteadOf "https://github.com/qtmleap/QuantumLeap"
+          fi
+
       - name: Validate Secrets
         env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || secrets.APP_STORE_CONNECT_API_KEY_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
-          ASC_KEY_CONTENT: ${{ secrets.ASC_KEY_CONTENT || secrets.ASC_KEY_P8_BASE64 || secrets.APP_STORE_CONNECT_API_KEY_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.TESTFLIGHT_ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TESTFLIGHT_ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+          ASC_KEY_CONTENT: ${{ secrets.TESTFLIGHT_ASC_KEY_CONTENT || secrets.ASC_KEY_CONTENT || secrets.ASC_KEY_P8_BASE64 }}
+          MATCH_PASSWORD: ${{ secrets.TESTFLIGHT_MATCH_PASSWORD || secrets.MATCH_PASSWORD }}
+          MATCH_TOKEN: ${{ steps.match-token.outputs.token || secrets.MATCH_GIT_TOKEN }}
         run: |
-          for var in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_CONTENT MATCH_PASSWORD; do
+          for var in ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_CONTENT MATCH_PASSWORD MATCH_TOKEN; do
             if [ -z "${!var}" ]; then
-              echo "::error::Missing required GitHub Secret: $var"
+              echo "::error::Missing required secret in 'testflight' environment: $var"
               exit 1
             fi
           done
-
-      - name: Configure Private Repository Access
-        env:
-          REPO_READ_TOKEN: ${{ secrets.QUANTUMLEAP_READ_TOKEN || secrets.MATCH_GIT_TOKEN }}
-        run: |
-          if [ -n "$REPO_READ_TOKEN" ]; then
-            git config --global url."https://x-access-token:${REPO_READ_TOKEN}@github.com/qtmleap/".insteadOf "https://github.com/qtmleap/"
-          fi
 
       - name: Validate Plists & AppIcons
         run: |
@@ -109,11 +135,11 @@ jobs:
 
       - name: Run Fastlane
         env:
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID || secrets.APP_STORE_CONNECT_API_KEY_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID || secrets.APP_STORE_CONNECT_API_KEY_ISSUER_ID }}
-          ASC_KEY_CONTENT: ${{ secrets.ASC_KEY_CONTENT || secrets.ASC_KEY_P8_BASE64 || secrets.APP_STORE_CONNECT_API_KEY_KEY }}
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
-          MATCH_GIT_TOKEN: ${{ secrets.MATCH_GIT_TOKEN || secrets.QUANTUMLEAP_READ_TOKEN }}
+          ASC_KEY_ID: ${{ secrets.TESTFLIGHT_ASC_KEY_ID || secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.TESTFLIGHT_ASC_ISSUER_ID || secrets.ASC_ISSUER_ID }}
+          ASC_KEY_CONTENT: ${{ secrets.TESTFLIGHT_ASC_KEY_CONTENT || secrets.ASC_KEY_CONTENT || secrets.ASC_KEY_P8_BASE64 }}
+          MATCH_PASSWORD: ${{ secrets.TESTFLIGHT_MATCH_PASSWORD || secrets.MATCH_PASSWORD }}
+          MATCH_GIT_TOKEN: ${{ steps.match-token.outputs.token || secrets.MATCH_GIT_TOKEN }}
           MATCH_GIT_BASIC_AUTHORIZATION: ${{ secrets.MATCH_GIT_BASIC_AUTHORIZATION }}
           LANE: ${{ github.event.inputs.lane || 'beta' }}
           INPUT_VERSION: ${{ github.event.inputs.marketing_version }}
