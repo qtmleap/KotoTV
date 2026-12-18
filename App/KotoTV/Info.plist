@@ -6,8 +6,6 @@
     <dict>
         <key>NSAllowsArbitraryLoads</key>
         <true/>
-        <key>NSAllowsLocalNetworking</key>
-        <true/>
     </dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>自宅LAN上のKotoTVサーバーに接続してライブ放送や録画を再生するためにローカルネットワークを使用します。</string>
